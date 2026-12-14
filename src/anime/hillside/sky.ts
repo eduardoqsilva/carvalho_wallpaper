@@ -1,6 +1,6 @@
 // Time of day: the scene follows the real clock. The sun's elevation (from date, hour and latitude) drives every
 // look parameter, so dawn, golden hour, blue hour and night blend into each other as slowly as they do outside.
-// URL overrides: ?hour=20.5 (frozen clock), ?phase=golden|dawn|morning|noon|sunset|dusk|night, ?golden=1, ?date=2026-12-24, ?season=autumn|winter|summer|christmas|halloween, ?holidays=0, ?christmas=0|1, ?halloween=1, ?fog=0..1, ?cycle=120 (one whole day every 120 s), ?lat=-23.5, ?lon=-46.6
+// URL overrides: ?hour=20.5 (frozen clock), ?phase=golden|dawn|morning|noon|sunset|dusk|night, ?golden=1, ?date=2026-12-24, ?season=autumn|winter|summer|christmas|halloween|newyear, ?holidays=0, ?christmas=0|1, ?halloween=1, ?reveillon=0|1, ?fireworks=1, ?fog=0..1, ?cycle=120 (one whole day every 120 s), ?lat=-23.5, ?lon=-46.6
 import {W, HOR} from './wind';
 import {SUN} from './oneOak';
 
@@ -21,10 +21,10 @@ const T0 = Date.now();
 const yr = new Date().getFullYear();
 const stdOffsetMin = Math.max(new Date(yr, 0, 1).getTimezoneOffset(), new Date(yr, 6, 1).getTimezoneOffset());
 
-export type Season = 'summer' | 'autumn' | 'winter' | 'christmas' | 'halloween';
+export type Season = 'summer' | 'autumn' | 'winter' | 'christmas' | 'halloween' | 'newyear';
 export const isWinterLike = (s: Season) => s === 'winter' || s === 'christmas';
 export const isAutumnLike = (s: Season) => s === 'autumn' || s === 'halloween';
-export const isHolidaySeason = (s: Season) => s === 'christmas' || s === 'halloween';
+export const isHolidaySeason = (s: Season) => s === 'christmas' || s === 'halloween' || s === 'newyear';
 function parseSeasonPref(raw: string | null): 'auto' | Season {
   const s = (raw ?? '').trim().toLowerCase();
   if (s === 'summer' || s === 'verao' || s === 'verão') return 'summer';
@@ -32,6 +32,7 @@ function parseSeasonPref(raw: string | null): 'auto' | Season {
   if (s === 'winter' || s === 'inverno') return 'winter';
   if (s === 'christmas' || s === 'natal' || s === 'xmas') return 'christmas';
   if (s === 'halloween' || s === 'bruxas' || s === 'dia das bruxas') return 'halloween';
+  if (s === 'newyear' || s === 'new-year' || s === 'reveillon' || s === 'réveillon' || s === 'reveion' || s === 'anonovo' || s === 'ano-novo' || s === 'nye') return 'newyear';
   return 'auto';
 }
 
@@ -62,8 +63,13 @@ let seasonPref: 'auto' | Season = (Q.get('halloween') === '1' || Q.get('bruxas')
   ? 'halloween'
   : (Q.get('christmas') === '1' || Q.get('natal') === '1')
     ? 'christmas'
-    : parseSeasonPref(Q.get('season'));
-let holidaysEnabled = Q.get('holidays') !== '0' && Q.get('christmas') !== '0' && Q.get('natal') !== '0' && Q.get('halloween') !== '0';
+    : (Q.get('reveillon') === '1' || Q.get('newyear') === '1' || Q.get('anonovo') === '1' || Q.get('reveion') === '1')
+      ? 'newyear'
+      : parseSeasonPref(Q.get('season'));
+let holidaysEnabled = Q.get('holidays') !== '0'
+  && Q.get('christmas') !== '0' && Q.get('natal') !== '0'
+  && Q.get('halloween') !== '0'
+  && Q.get('reveillon') !== '0' && Q.get('newyear') !== '0' && Q.get('anonovo') !== '0';
 let enableFireflies = true;
 let enableMeteors = true;
 
@@ -105,17 +111,30 @@ function clock(): Date {
 }
 
 export function isHalloweenWeek(d: Date = clock()): boolean {
-  return d.getMonth() === 9 && d.getDate() >= 25 && d.getDate() <= 31;
+  const m = d.getMonth(), day = d.getDate();
+  return (m === 9 && day >= 15) || (m === 10 && day <= 2);
 }
 
 export function isChristmasWeek(d: Date = clock()): boolean {
-  return d.getMonth() === 11 && d.getDate() >= 19 && d.getDate() <= 26;
+  return d.getMonth() === 11 && d.getDate() >= 1 && d.getDate() <= 25;
+}
+
+export function isNewYearEvent(d: Date = clock()): boolean {
+  const m = d.getMonth(), day = d.getDate();
+  return (m === 11 && day === 31) || (m === 0 && day === 1);
+}
+
+export function isNewYearMidnightWindow(d: Date = clock()): boolean {
+  const m = d.getMonth(), day = d.getDate();
+  const h = d.getHours() + d.getMinutes() / 60 + d.getSeconds() / 3600;
+  return (m === 11 && day === 31 && h >= 23 + 55 / 60) || (m === 0 && day === 1 && h <= 0.5);
 }
 
 export function getActiveSeason(): Season {
   if (seasonPref !== 'auto') return seasonPref;
   const d = clock();
   if (holidaysEnabled) {
+    if (isNewYearEvent(d)) return 'newyear';
     if (isChristmasWeek(d)) return 'christmas';
     if (isHalloweenWeek(d)) return 'halloween';
   }

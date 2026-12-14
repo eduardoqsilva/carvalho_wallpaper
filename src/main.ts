@@ -85,7 +85,7 @@ let ready = false;
 let bakeToken = 0;
 let densityTimer: ReturnType<typeof setTimeout> | null = null;
 
-const SEASON_LABEL: Record<Season, string> = {summer: 'verão', autumn: 'outono', winter: 'inverno', christmas: 'natal', halloween: 'halloween'};
+const SEASON_LABEL: Record<Season, string> = {summer: 'verão', autumn: 'outono', winter: 'inverno', christmas: 'natal', halloween: 'halloween', newyear: 'réveillon'};
 
 function updateHud(fps: number, t: number) {
   if (!showHud || !hud) return;
@@ -211,7 +211,7 @@ function scheduleDensityRebuild() {
 
     if (props.season) {
       const raw = String(props.season.value ?? 'auto');
-      const pref = (raw === 'summer' || raw === 'autumn' || raw === 'winter' || raw === 'christmas' || raw === 'halloween') ? raw : 'auto';
+      const pref = (raw === 'summer' || raw === 'autumn' || raw === 'winter' || raw === 'christmas' || raw === 'halloween' || raw === 'newyear') ? raw : 'auto';
       setSeasonPref(pref);
       const next = getActiveSeason();
       if (ready && next !== currentSeason) void rebuildSeason(next);
@@ -358,7 +358,7 @@ window.addEventListener('keydown', (e) => {
     syncWeatherApi();
     return;
   }
-  const map: Record<string, 'auto' | Season> = {'1': 'summer', '2': 'autumn', '3': 'winter', '4': 'christmas', '5': 'halloween', '0': 'auto'};
+  const map: Record<string, 'auto' | Season> = {'1': 'summer', '2': 'autumn', '3': 'winter', '4': 'christmas', '5': 'halloween', '6': 'newyear', '0': 'auto'};
   if (!(e.key in map)) return;
   setSeasonPref(map[e.key]);
   const next = getActiveSeason();

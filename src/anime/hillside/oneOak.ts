@@ -420,7 +420,7 @@ function raysCanvas(seed: number) {
 type Layer = {trees: HTree[]};
 export type ChristmasLight = {T: HTree; u: number; v: number; piece?: HPiece; col: [number, number, number]; s: number; ph: number; freq: number};
 export type ChristmasStar = {T: HTree; u: number; v: number; piece?: HPiece; s: number; ph: number};
-export type Pumpkin = {x: number; y: number; s: number; variant: 0 | 1 | 2; flip: boolean; ph: number; par: number; layer: 'L23' | 'L1'};
+export type Pumpkin = {x: number; y: number; s: number; variant: 0 | 1 | 2 | 3 | 4 | 5; rot: number; ph: number; par: number; layer: 'L23' | 'L2' | 'L1'};
 export type Hill = {
   season: Season;
   sky: HTMLCanvasElement; skyBare: HTMLCanvasElement; clouds: HTMLCanvasElement; cirrus: HTMLCanvasElement; hills: HTMLCanvasElement; ridge: [HTMLCanvasElement, HTMLCanvasElement]; ground: HTMLCanvasElement;
@@ -474,7 +474,7 @@ export async function paintOneOak(season: Season = 'summer', onProgress?: (msg: 
   const deferLook = Boolean(density?.deferLook);
   const treeMul = clamp(density?.trees ?? 1, 0.25, 2.0);
   const shrubMul = clamp(density?.shrubs ?? 1, 0, 2.5);
-  const winter = isWinterLike(season), xmas = season === 'christmas', hallow = season === 'halloween', autumn = season === 'autumn';
+  const winter = isWinterLike(season), xmas = season === 'christmas', hallow = season === 'halloween', autumn = season === 'autumn', newYear = season === 'newyear';
   const hzNear = hallow ? '#cfc4d0' : autumn ? '#e0d4c8' : winter ? '#d4e2ee' : '#cfe3e6';
   const hzMid = hallow ? '#d3c8d6' : autumn ? '#e4d8ca' : winter ? '#dae6f0' : '#d3e8e6';
   const hzFar = hallow ? '#a89eb6' : autumn ? '#b8b6c2' : winter ? '#adc2d6' : '#97bac8';
@@ -784,85 +784,92 @@ export async function paintOneOak(season: Season = 'summer', onProgress?: (msg: 
   };
   const christmasLights: ChristmasLight[] = [];
   const christmasStars: ChristmasStar[] = [];
-  if (xmas) {
-    const xr = rng(1225);
-    const PAL: [number, number, number][] = [
-      [1.0, 0.84, 0.42], [1.0, 0.24, 0.22], [0.25, 0.95, 0.48], [1.0, 0.96, 0.84], [0.45, 0.82, 1.0],
-    ];
-    const WARM: [number, number, number][] = [[1.0, 0.86, 0.48], [1.0, 0.95, 0.76], [1.0, 0.72, 0.34]];
-    const coneHalfW = (T: HTree, v: number) => {
-      const sp = SPECIES[T.id], dy = (v - T.ccy) / (v < T.ccy ? T.ry : sp.ryB);
-      const u = clamp((dy + 1) / 2);
-      return T.cr * (0.05 + 0.95 * Math.pow(u, 0.9));
-    };
-    const findTreeApex = (T: HTree): {u: number; v: number; piece?: HPiece} => {
-      let bestU = T.ccx, bestV = 1e9, bestPiece: HPiece | undefined;
-      for (const P of T.pieces) {
-        if (P.y - P.pad / T.s > bestV) continue;
-        const c = P.c, ctx = c.getContext('2d');
-        if (!ctx) continue;
-        const img = ctx.getImageData(0, 0, c.width, c.height).data;
-        for (let py = 0; py < c.height; py++) {
-          const candV = P.y + (py + 0.5 - P.pad) / T.s;
-          if (candV >= bestV) break;
-          let sumX = 0, cnt = 0;
-          const rowEnd = Math.min(c.height, py + 4);
-          for (let ry = py; ry < rowEnd; ry++) {
-            const off = ry * c.width * 4;
-            for (let px = 0; px < c.width; px++) {
-              if (img[off + px * 4 + 3] > 40) { sumX += px; cnt++; }
+  if (xmas || newYear) {
+    const xr = rng(xmas ? 1225 : 1231);
+    const WARM: [number, number, number][] = xmas
+      ? [[1.0, 0.86, 0.48], [1.0, 0.95, 0.76], [1.0, 0.72, 0.34]]
+      : [[1.0, 0.94, 0.72], [1.0, 0.82, 0.38], [1.0, 0.98, 0.94], [1.0, 0.86, 0.76]];
+    if (xmas) {
+      const PAL: [number, number, number][] = [
+        [1.0, 0.84, 0.42], [1.0, 0.24, 0.22], [0.25, 0.95, 0.48], [1.0, 0.96, 0.84], [0.45, 0.82, 1.0],
+      ];
+      const coneHalfW = (T: HTree, v: number) => {
+        const sp = SPECIES[T.id], dy = (v - T.ccy) / (v < T.ccy ? T.ry : sp.ryB);
+        const u = clamp((dy + 1) / 2);
+        return T.cr * (0.05 + 0.95 * Math.pow(u, 0.9));
+      };
+      const findTreeApex = (T: HTree): {u: number; v: number; piece?: HPiece} => {
+        let bestU = T.ccx, bestV = 1e9, bestPiece: HPiece | undefined;
+        for (const P of T.pieces) {
+          if (P.y - P.pad / T.s > bestV) continue;
+          const c = P.c, ctx = c.getContext('2d');
+          if (!ctx) continue;
+          const img = ctx.getImageData(0, 0, c.width, c.height).data;
+          for (let py = 0; py < c.height; py++) {
+            const candV = P.y + (py + 0.5 - P.pad) / T.s;
+            if (candV >= bestV) break;
+            let sumX = 0, cnt = 0;
+            const rowEnd = Math.min(c.height, py + 4);
+            for (let ry = py; ry < rowEnd; ry++) {
+              const off = ry * c.width * 4;
+              for (let px = 0; px < c.width; px++) {
+                if (img[off + px * 4 + 3] > 40) { sumX += px; cnt++; }
+              }
+            }
+            if (cnt > 0) {
+              bestV = candV;
+              bestU = P.x + (sumX / cnt + 0.5 - P.pad) / T.s;
+              bestPiece = P;
+              break;
             }
           }
-          if (cnt > 0) {
-            bestV = candV;
-            bestU = P.x + (sumX / cnt + 0.5 - P.pad) / T.s;
-            bestPiece = P;
-            break;
+        }
+        return bestV < 1e8 ? {u: bestU, v: bestV, piece: bestPiece} : {u: T.ccx, v: T.top + 14};
+      };
+      const findClusterPiece = (T: HTree, u: number, v: number): HPiece | undefined => {
+        for (let i = T.pieces.length - 1; i >= 0; i--) {
+          const P = T.pieces[i];
+          if (P.kind !== 'cluster') continue;
+          const wU = (P.c.width - 2 * P.pad) / T.s, hU = (P.c.height - 2 * P.pad) / T.s;
+          if (u >= P.x && u <= P.x + wU && v >= P.y && v <= P.y + hU) return P;
+        }
+        return undefined;
+      };
+      const dressPine = (T: HTree, rows: number, perRow: number, sBase: number, pal: [number, number, number][], withStar: boolean, starS: number) => {
+        if (withStar) {
+          const apex = findTreeApex(T);
+          christmasStars.push({T, u: apex.u, v: apex.v + 4, piece: apex.piece, s: starS, ph: xr() * 6.28});
+        }
+        const v0 = T.top + 88, v1 = 975;
+        for (let row = 0; row < rows; row++) {
+          const vb = v0 + (v1 - v0) * ((row + 0.35) / rows);
+          const cnt = Math.max(3, Math.round(perRow * (0.45 + 0.75 * (row / Math.max(1, rows - 1)))));
+          for (let k = 0; k < cnt; k++) {
+            const frac = cnt === 1 ? 0.5 : k / (cnt - 1);
+            const span = coneHalfW(T, vb) * 0.78;
+            const u = T.ccx + (frac * 2 - 1) * span + (xr() - 0.5) * 14;
+            const sag = Math.sin(frac * Math.PI) * 26;
+            const v = vb + sag + (xr() - 0.5) * 12;
+            christmasLights.push({T, u, v, piece: findClusterPiece(T, u, v), col: pal[(row + k) % pal.length], s: sBase * (0.85 + xr() * 0.35), ph: xr() * 6.28, freq: 1.4 + xr() * 1.8});
           }
         }
-      }
-      return bestV < 1e8 ? {u: bestU, v: bestV, piece: bestPiece} : {u: T.ccx, v: T.top + 14};
-    };
-    const findClusterPiece = (T: HTree, u: number, v: number): HPiece | undefined => {
-      for (let i = T.pieces.length - 1; i >= 0; i--) {
-        const P = T.pieces[i];
-        if (P.kind !== 'cluster') continue;
-        const wU = (P.c.width - 2 * P.pad) / T.s, hU = (P.c.height - 2 * P.pad) / T.s;
-        if (u >= P.x && u <= P.x + wU && v >= P.y && v <= P.y + hU) return P;
-      }
-      return undefined;
-    };
-    const dressPine = (T: HTree, rows: number, perRow: number, sBase: number, pal: [number, number, number][], withStar: boolean, starS: number) => {
-      if (withStar) {
-        const apex = findTreeApex(T);
-        christmasStars.push({T, u: apex.u, v: apex.v + 4, piece: apex.piece, s: starS, ph: xr() * 6.28});
-      }
-      const v0 = T.top + 88, v1 = 975;
-      for (let row = 0; row < rows; row++) {
-        const vb = v0 + (v1 - v0) * ((row + 0.35) / rows);
-        const cnt = Math.max(3, Math.round(perRow * (0.45 + 0.75 * (row / Math.max(1, rows - 1)))));
-        for (let k = 0; k < cnt; k++) {
-          const frac = cnt === 1 ? 0.5 : k / (cnt - 1);
-          const span = coneHalfW(T, vb) * 0.78;
-          const u = T.ccx + (frac * 2 - 1) * span + (xr() - 0.5) * 14;
-          const sag = Math.sin(frac * Math.PI) * 26;
-          const v = vb + sag + (xr() - 0.5) * 12;
-          christmasLights.push({T, u, v, piece: findClusterPiece(T, u, v), col: pal[(row + k) % pal.length], s: sBase * (0.85 + xr() * 0.35), ph: xr() * 6.28, freq: 1.4 + xr() * 1.8});
-        }
-      }
-    };
-    dressPine(rightCompanion, 7, 11, 1.08, PAL, true, 1.15);
-    dressPine(xmasLeftPine, 5, 7, 0.95, [PAL[0], PAL[1], PAL[3]], true, 0.72);
-    dressPine(xmasRightPine, 5, 7, 0.95, [PAL[0], PAL[1], PAL[3]], true, 0.72);
-    if (L23.includes(xmasFarPine)) dressPine(xmasFarPine, 4, 6, 0.9, [PAL[0], PAL[3]], false, 0);
-    // warm fairy lights woven across the hero oak's snowy boughs
-    for (let i = 0; i < 56; i++) {
-      const a = xr() * Math.PI * 2, rad = Math.sqrt(xr()) * 0.86;
-      const u = hero.ccx + Math.cos(a) * rad * hero.cr;
-      const v = clamp(hero.ccy + Math.sin(a) * rad * hero.ry * 0.85, hero.top + 70, 860);
-      christmasLights.push({T: hero, u, v, col: WARM[i % WARM.length], s: 0.78 + xr() * 0.32, ph: xr() * 6.28, freq: 1.1 + xr() * 1.4});
+      };
+      dressPine(rightCompanion, 7, 11, 1.08, PAL, true, 1.15);
+      dressPine(xmasLeftPine!, 5, 7, 0.95, [PAL[0], PAL[1], PAL[3]], true, 0.72);
+      dressPine(xmasRightPine!, 5, 7, 0.95, [PAL[0], PAL[1], PAL[3]], true, 0.72);
+      if (L23.includes(xmasFarPine!)) dressPine(xmasFarPine!, 4, 6, 0.9, [PAL[0], PAL[3]], false, 0);
     }
-    // cozy fairy lights across snow-capped foreground/root shrubs
+    // warm fairy lights woven across the hero oak's boughs (Christmas & New Year's Eve)
+    const heroLights = newYear ? 68 : 56;
+    const heroRadMax = newYear ? 0.72 : 0.86;
+    const heroLightScale = newYear ? 0.64 : 0.78;
+    for (let i = 0; i < heroLights; i++) {
+      const a = xr() * Math.PI * 2, rad = Math.sqrt(xr()) * heroRadMax;
+      const u = hero.ccx + Math.cos(a) * rad * hero.cr;
+      const v = clamp(hero.ccy + Math.sin(a) * rad * hero.ry * 0.82, hero.top + 85, 845);
+      christmasLights.push({T: hero, u, v, col: WARM[i % WARM.length], s: heroLightScale + xr() * 0.28, ph: xr() * 6.28, freq: 1.1 + xr() * 1.4});
+    }
+    // cozy fairy lights across foreground/root shrubs
     for (const sh of [L23Shrubs[0], L23Shrubs[2], L23Shrubs[6], ...L1.filter((t) => t.cls === 'shrub').slice(0, 2)]) {
       if (!sh) continue;
       for (let i = 0; i < 8; i++) {
@@ -875,23 +882,32 @@ export async function paintOneOak(season: Season = 'summer', onProgress?: (msg: 
   const pumpkins: Pumpkin[] = [];
   if (hallow) {
     const pr = rng(1031);
-    const addPumpkin = (x: number, y: number, s: number, variant: 0 | 1 | 2, layer: 'L23' | 'L1') => {
-      pumpkins.push({x, y, s, variant, flip: pr() < 0.5, ph: pr() * 6.28, par: parY(y), layer});
+    const addPumpkin = (x: number, y: number, s: number, variant: 0 | 1 | 2 | 3 | 4 | 5, layer: 'L23' | 'L2' | 'L1', rot?: number) => {
+      pumpkins.push({x, y, s, variant, rot: rot ?? (pr() - 0.5) * 0.12, ph: pr() * 6.28, par: parY(y), layer});
     };
-    // cluster around the hero oak's roots & knoll
-    addPumpkin(HERO_X - 72, HERO_BASE + 10, 0.62, 0, 'L23');
-    addPumpkin(HERO_X - 42, HERO_BASE + 16, 0.50, 2, 'L23');
-    addPumpkin(HERO_X + 64, HERO_BASE + 12, 0.60, 1, 'L23');
-    addPumpkin(HERO_X + 104, HERO_BASE + 18, 0.54, 0, 'L23');
-    addPumpkin(HERO_X - 240, HERO_BASE + 16, 0.58, 1, 'L23');
-    // lining the dirt path leading up to the oak
-    addPumpkin(pathX(778) + pathHW(778) + 22, 778, 0.66, 0, 'L23');
-    addPumpkin(pathX(820) - pathHW(820) - 26, 820, 0.78, 1, 'L23');
-    addPumpkin(pathX(868) + pathHW(868) + 34, 868, 0.90, 2, 'L23');
-    addPumpkin(pathX(920) - pathHW(920) - 36, 920, 1.04, 0, 'L1');
-    addPumpkin(pathX(962) + pathHW(962) + 42, 962, 1.14, 1, 'L1');
-    addPumpkin(pathX(1002) - pathHW(1002) - 48, 1002, 1.24, 2, 'L1');
-    addPumpkin(pathX(990) + pathHW(990) + 120, 990, 1.10, 0, 'L1');
+    // clusters around the hero oak's roots & knoll
+    addPumpkin(HERO_X - 76, HERO_BASE + 12, 0.66, 0, 'L23', -0.05);
+    addPumpkin(HERO_X - 44, HERO_BASE + 18, 0.45, 5, 'L23', 0.07);
+    addPumpkin(HERO_X + 66, HERO_BASE + 12, 0.64, 1, 'L23', 0.04);
+    addPumpkin(HERO_X + 106, HERO_BASE + 18, 0.54, 4, 'L23', -0.06);
+    addPumpkin(HERO_X - 242, HERO_BASE + 16, 0.60, 2, 'L23', 0.05);
+    addPumpkin(HERO_X - 274, HERO_BASE + 21, 0.42, 5, 'L23', -0.08);
+    // cozy pair by the trail lantern & upper path
+    addPumpkin(pathX(778) + pathHW(778) + 22, 778, 0.68, 3, 'L23', -0.04);
+    addPumpkin(pathX(806) - pathHW(806) - 54, 806, 0.72, 0, 'L23', 0.05);
+    addPumpkin(pathX(814) - pathHW(814) - 24, 814, 0.48, 5, 'L23', -0.06);
+    // mid-ground path clusters (L2 depth band)
+    addPumpkin(pathX(864) + pathHW(864) + 34, 864, 0.92, 2, 'L2', -0.05);
+    addPumpkin(pathX(873) + pathHW(873) + 78, 873, 0.64, 4, 'L2', 0.07);
+    addPumpkin(pathX(890) - pathHW(890) - 34, 890, 0.88, 1, 'L2', 0.04);
+    // foreground path clusters (L1)
+    addPumpkin(pathX(932) - pathHW(932) - 38, 932, 1.06, 0, 'L1', -0.05);
+    addPumpkin(pathX(962) + pathHW(962) + 42, 962, 1.16, 1, 'L1', 0.05);
+    addPumpkin(pathX(992) + pathHW(992) + 114, 992, 1.14, 4, 'L1', -0.04);
+    addPumpkin(pathX(1002) + pathHW(1002) + 64, 1002, 0.78, 2, 'L1', 0.06);
+    addPumpkin(pathX(996) - pathHW(996) - 52, 996, 1.28, 3, 'L1', 0.04);
+    addPumpkin(pathX(1004) - pathHW(1004) - 104, 1004, 0.84, 5, 'L1', -0.07);
+    pumpkins.sort((a, b) => a.y - b.y);
   }
   const skip = (x: number, y: number, q: number) => onPath(x, y, q);
   const gw = W + PAN * 1.5 + 160, nk = gw / 2470 * 0.8, gk = winter ? 0.34 : 1;

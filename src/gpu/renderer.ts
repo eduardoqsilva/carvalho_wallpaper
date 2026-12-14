@@ -2,7 +2,7 @@ import {W, H, HOR, LOOP, wind, windLag, noise1, windInt, ripple, WRESP} from '..
 import {WMASK} from '../anime/hillside/trees';
 import {PAN, SUN, parY, pathX, pathHW, camera, ChristmasLight, ChristmasStar, Pumpkin} from '../anime/hillside/oneOak';
 import {rng, FlowerColorConfig, FlowerColorMode, RGB01, resolveFlowerPalette} from '../anime/hillside/grass';
-import {timeOfDay, TOD, isSouth, hasFogOverride, isWinterLike} from '../anime/hillside/sky';
+import {timeOfDay, TOD, isSouth, hasFogOverride, isWinterLike, isNewYearMidnightWindow} from '../anime/hillside/sky';
 import {weatherAt, WeatherState} from '../anime/hillside/weather';
 
 const TB = {x: 337, y: 1066};
@@ -792,123 +792,471 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
     return uploadCanvas(c);
   })();
 
-  // Halloween jack-o'-lantern textures (3 variants: body + matching emissive carved face mask)
+  // Halloween jack-o'-lantern & heirloom pumpkin textures (6 variants: 256x256 body + emissive carved face mask)
   const pumpkinTex: Tex[] = [];
-  const pumpkinGlowTex: Tex[] = [];
-  for (let vi = 0; vi < 3; vi++) {
-    const [bc, bg] = makeCanvas(128, 128);
-    const [gc, gg] = makeCanvas(128, 128);
-    const rx = vi === 1 ? 37 : vi === 2 ? 48 : 44;
-    const ry = vi === 1 ? 42 : vi === 2 ? 32 : 36;
-    const cx = 64, cy = 74;
-
-    // stem on top
-    bg.fillStyle = '#384624';
-    bg.beginPath();
-    bg.moveTo(cx - 5, cy - ry + 5);
-    bg.quadraticCurveTo(cx - 4 + (vi === 1 ? 4 : -3), cy - ry - 14, cx + (vi === 1 ? 10 : -7), cy - ry - 16);
-    bg.lineTo(cx + (vi === 1 ? 14 : -1), cy - ry - 12);
-    bg.quadraticCurveTo(cx + 5, cy - ry - 4, cx + 6, cy - ry + 5);
-    bg.closePath();
-    bg.fill();
-    bg.fillStyle = '#556834';
-    bg.beginPath();
-    bg.moveTo(cx - 4, cy - ry + 4);
-    bg.quadraticCurveTo(cx - 2, cy - ry - 10, cx + (vi === 1 ? 10 : -7), cy - ry - 16);
-    bg.lineTo(cx + 1, cy - ry - 12);
-    bg.quadraticCurveTo(cx + 2, cy - ry - 2, cx, cy - ry + 4);
-    bg.closePath();
-    bg.fill();
-
-    // scalloped pumpkin silhouette + rib shading
-    const traceBody = (k: CanvasRenderingContext2D) => {
-      k.beginPath();
-      k.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+  const pumpkinGlowTex: (Tex | null)[] = [];
+  {
+    type PumpkinSpec = {
+      rx: number; ry: number; lobes: number; stemLean: number; stemH: number;
+      carved: boolean; tendril: boolean; leaf: number; mottle: boolean;
+      pal: {hi: string; lit: string; mid: string; shade: string; deep: string; crease: string; flesh: string; fleshHi: string; rim: string};
     };
-    bg.save();
-    traceBody(bg);
-    bg.clip();
-    const pg = bg.createRadialGradient(cx - rx * 0.34, cy - ry * 0.32, rx * 0.1, cx + rx * 0.15, cy + ry * 0.15, rx * 1.25);
-    if (vi === 2) { pg.addColorStop(0, '#ffa834'); pg.addColorStop(0.5, '#e26a14'); pg.addColorStop(1, '#7c2b0e'); }
-    else { pg.addColorStop(0, '#ff9824'); pg.addColorStop(0.5, '#da5c12'); pg.addColorStop(1, '#75270d'); }
-    bg.fillStyle = pg;
-    bg.fillRect(0, 0, 128, 128);
+    const PUMPKIN_SPECS: PumpkinSpec[] = [
+      { // 0: classic plump harvest jack-o'-lantern
+        rx: 84, ry: 68, lobes: 7, stemLean: -10, stemH: 26, carved: true, tendril: true, leaf: 1, mottle: false,
+        pal: {hi: '#ffc95c', lit: '#ff9624', mid: '#de5b10', shade: '#992f0d', deep: '#491514', crease: '#361012', flesh: '#dc7e22', fleshHi: '#ffba52', rim: '#2b0f0c'},
+      },
+      { // 1: tall spooky wicked jack-o'-lantern
+        rx: 72, ry: 78, lobes: 5, stemLean: 14, stemH: 30, carved: true, tendril: false, leaf: 0, mottle: false,
+        pal: {hi: '#ffb64c', lit: '#ee751a', mid: '#c2400e', shade: '#7e200d', deep: '#3e0f14', crease: '#2e0a10', flesh: '#d46e1e', fleshHi: '#f8a644', rim: '#250b0c'},
+      },
+      { // 2: squat golden Cinderella jack-o'-lantern
+        rx: 94, ry: 57, lobes: 7, stemLean: -14, stemH: 22, carved: true, tendril: true, leaf: -1, mottle: false,
+        pal: {hi: '#ffdd74', lit: '#f6a328', mid: '#d66d14', shade: '#8e380e', deep: '#4a1b12', crease: '#381310', flesh: '#eb982e', fleshHi: '#ffd066', rim: '#2f130c'},
+      },
+      { // 3: deep russet crooked-smirk jack-o'-lantern
+        rx: 80, ry: 71, lobes: 7, stemLean: 10, stemH: 25, carved: true, tendril: false, leaf: 1, mottle: false,
+        pal: {hi: '#ff9a48', lit: '#da5a1b', mid: '#a43214', shade: '#661912', deep: '#350d14', crease: '#270910', flesh: '#ce6220', fleshHi: '#f29640', rim: '#230b0e'},
+      },
+      { // 4: pale cream ghostly heirloom jack-o'-lantern
+        rx: 86, ry: 65, lobes: 7, stemLean: -7, stemH: 24, carved: true, tendril: true, leaf: 0, mottle: true,
+        pal: {hi: '#fff7e2', lit: '#ebd9b2', mid: '#c6ac80', shade: '#8a7050', deep: '#47372c', crease: '#372924', flesh: '#f0b662', fleshHi: '#ffe09a', rim: '#32231e'},
+      },
+      { // 5: uncarved mottled autumn heirloom companion
+        rx: 88, ry: 59, lobes: 7, stemLean: 12, stemH: 23, carved: false, tendril: true, leaf: -1, mottle: true,
+        pal: {hi: '#ffd262', lit: '#ee8e24', mid: '#bf5415', shade: '#7b2a11', deep: '#3f1514', crease: '#2f0f12', flesh: '#e08224', fleshHi: '#ffba52', rim: '#2b100c'},
+      },
+    ];
 
-    for (const frac of [-0.66, -0.34, 0, 0.34, 0.66]) {
-      const rxOff = cx + frac * rx * 0.72, rw = rx * (0.34 - Math.abs(frac) * 0.1);
-      bg.strokeStyle = 'rgba(84,26,8,0.42)';
-      bg.lineWidth = 2.6;
-      bg.beginPath(); bg.ellipse(rxOff, cy, rw, ry * 1.03, 0, 0, Math.PI * 2); bg.stroke();
-      if (frac <= 0.1) {
-        bg.strokeStyle = 'rgba(255,212,118,0.34)';
-        bg.lineWidth = 2.0;
-        bg.beginPath(); bg.ellipse(rxOff - 2, cy - 2, rw * 0.9, ry * 0.96, 0, Math.PI * 0.75, Math.PI * 1.45); bg.stroke();
+    const buildContour = (cx: number, rawCy: number, rx: number, ry: number, lobes: number) => {
+      const pts: [number, number][] = [];
+      const N = 128;
+      let maxY = -1e9;
+      for (let i = 0; i < N; i++) {
+        const th = (i / N) * Math.PI * 2;
+        const c = Math.cos(th), s = Math.sin(th);
+        const u = Math.asin(clamp(c, -1, 1)) / (Math.PI * 0.5);
+        const lobeH = Math.pow(Math.abs(Math.cos(u * lobes * Math.PI * 0.5)), 0.72);
+        const scWeight = Math.pow(Math.abs(s), 1.35) * (s < 0 ? 1.15 : 0.72);
+        const scallop = (lobeH - 0.35) * 7.2 * scWeight;
+        const basin = s < 0 && Math.abs(c) < 0.42
+          ? 10.5 * Math.pow(Math.max(0, 1 - (c / 0.42) ** 2), 1.6) * Math.max(0, -s)
+          : 0;
+        const flat = s > 0.62
+          ? 6.2 * Math.pow((s - 0.62) / 0.38, 1.45) * Math.max(0, 1 - c * c * 1.4)
+          : 0;
+        const x = cx + c * rx * (1 + 0.038 * (1 - s * s));
+        const y = rawCy + s * ry - (s < 0 ? scallop - basin : -scallop + flat);
+        if (y > maxY) maxY = y;
+        pts.push([x, y]);
       }
-    }
-    bg.restore();
+      const dy = 224 - maxY;
+      for (const pt of pts) pt[1] += dy;
+      return {pts, cy: rawCy + dy};
+    };
 
-    // subtle bottom rim shadow
-    bg.strokeStyle = 'rgba(42,14,6,0.5)';
-    bg.lineWidth = 2.2;
-    traceBody(bg);
-    bg.stroke();
+    const traceContour = (k: CanvasRenderingContext2D, pts: [number, number][]) => {
+      k.beginPath();
+      const n = pts.length;
+      for (let i = 0; i < n; i++) {
+        const p0 = pts[i], p1 = pts[(i + 1) % n];
+        const mx = (p0[0] + p1[0]) * 0.5, my = (p0[1] + p1[1]) * 0.5;
+        if (i === 0) {
+          const pLast = pts[n - 1];
+          k.moveTo((pLast[0] + p0[0]) * 0.5, (pLast[1] + p0[1]) * 0.5);
+        }
+        k.quadraticCurveTo(p0[0], p0[1], mx, my);
+      }
+      k.closePath();
+    };
 
-    // carved face openings (shared between dark interior bevel and glowing candle mask)
-    const traceFace = (k: CanvasRenderingContext2D) => {
+    const traceFace = (k: CanvasRenderingContext2D, vi: number, cx: number, cy: number, rx: number, ry: number) => {
+      const sx = rx / 84, sy = ry / 68;
+      const X = (dx: number) => cx + dx * sx;
+      const Y = (dy: number) => cy + dy * sy;
       k.beginPath();
       if (vi === 0) {
-        // classic triangle eyes + nose + jagged grin
-        k.moveTo(cx - 21, cy - 4); k.lineTo(cx - 12, cy - 17); k.lineTo(cx - 5, cy - 4); k.closePath();
-        k.moveTo(cx + 5, cy - 4); k.lineTo(cx + 12, cy - 17); k.lineTo(cx + 21, cy - 4); k.closePath();
-        k.moveTo(cx - 4, cy + 5); k.lineTo(cx, cy - 2); k.lineTo(cx + 4, cy + 5); k.closePath();
-        k.moveTo(cx - 24, cy + 10);
-        k.lineTo(cx - 14, cy + 13); k.lineTo(cx - 11, cy + 9); k.lineTo(cx - 6, cy + 14);
-        k.lineTo(cx, cy + 10); k.lineTo(cx + 6, cy + 14); k.lineTo(cx + 11, cy + 9);
-        k.lineTo(cx + 14, cy + 13); k.lineTo(cx + 24, cy + 10);
-        k.quadraticCurveTo(cx + 16, cy + 25, cx, cy + 25);
-        k.quadraticCurveTo(cx - 16, cy + 25, cx - 24, cy + 10);
+        // classic mischievous jack-o'-lantern
+        k.moveTo(X(-41), Y(-9)); k.quadraticCurveTo(X(-33), Y(-25), X(-23), Y(-33)); k.lineTo(X(-10), Y(-11)); k.closePath();
+        k.moveTo(X(10), Y(-11)); k.lineTo(X(23), Y(-33)); k.quadraticCurveTo(X(33), Y(-25), X(41), Y(-9)); k.closePath();
+        k.moveTo(X(-8), Y(8)); k.lineTo(X(0), Y(-6)); k.lineTo(X(8), Y(8)); k.closePath();
+        k.moveTo(X(-46), Y(16));
+        k.lineTo(X(-29), Y(21)); k.lineTo(X(-26), Y(13)); k.lineTo(X(-14), Y(15)); k.lineTo(X(-12), Y(23));
+        k.lineTo(X(12), Y(23)); k.lineTo(X(14), Y(15)); k.lineTo(X(26), Y(13)); k.lineTo(X(29), Y(21)); k.lineTo(X(46), Y(16));
+        k.quadraticCurveTo(X(34), Y(44), X(14), Y(46));
+        k.lineTo(X(12), Y(36)); k.lineTo(X(4), Y(36)); k.lineTo(X(2), Y(47));
+        k.lineTo(X(-2), Y(47)); k.lineTo(X(-4), Y(36)); k.lineTo(X(-12), Y(36)); k.lineTo(X(-14), Y(46));
+        k.quadraticCurveTo(X(-34), Y(44), X(-46), Y(16));
         k.closePath();
       } else if (vi === 1) {
-        // slanted spooky eyes + wide stitched grin
-        k.moveTo(cx - 19, cy - 6); k.lineTo(cx - 13, cy - 18); k.lineTo(cx - 4, cy - 9); k.closePath();
-        k.moveTo(cx + 4, cy - 9); k.lineTo(cx + 13, cy - 18); k.lineTo(cx + 19, cy - 6); k.closePath();
-        k.moveTo(cx - 3, cy + 4); k.lineTo(cx, cy - 3); k.lineTo(cx + 3, cy + 4); k.closePath();
-        k.moveTo(cx - 21, cy + 11);
-        k.lineTo(cx - 9, cy + 15); k.lineTo(cx - 6, cy + 10); k.lineTo(cx, cy + 16);
-        k.lineTo(cx + 6, cy + 10); k.lineTo(cx + 9, cy + 15); k.lineTo(cx + 21, cy + 11);
-        k.quadraticCurveTo(cx + 14, cy + 27, cx, cy + 27);
-        k.quadraticCurveTo(cx - 14, cy + 27, cx - 21, cy + 11);
+        // tall wicked jack-o'-lantern with sharp slanted eyes & staggered fangs
+        k.moveTo(X(-38), Y(-14)); k.lineTo(X(-24), Y(-34)); k.lineTo(X(-7), Y(-15)); k.quadraticCurveTo(X(-22), Y(-11), X(-38), Y(-14)); k.closePath();
+        k.moveTo(X(7), Y(-15)); k.lineTo(X(24), Y(-34)); k.lineTo(X(38), Y(-14)); k.quadraticCurveTo(X(22), Y(-11), X(7), Y(-15)); k.closePath();
+        k.moveTo(X(-7), Y(7)); k.lineTo(X(0), Y(-7)); k.lineTo(X(7), Y(7)); k.lineTo(X(0), Y(4)); k.closePath();
+        k.moveTo(X(-42), Y(10));
+        k.lineTo(X(-24), Y(21)); k.lineTo(X(-19), Y(12)); k.lineTo(X(-8), Y(23));
+        k.lineTo(X(0), Y(13)); k.lineTo(X(8), Y(23)); k.lineTo(X(19), Y(12)); k.lineTo(X(24), Y(21)); k.lineTo(X(42), Y(10));
+        k.quadraticCurveTo(X(28), Y(44), X(11), Y(45));
+        k.lineTo(X(7), Y(34)); k.lineTo(X(0), Y(45)); k.lineTo(X(-7), Y(34)); k.lineTo(X(-11), Y(45));
+        k.quadraticCurveTo(X(-28), Y(44), X(-42), Y(10));
+        k.closePath();
+      } else if (vi === 2) {
+        // jolly crescent-eyed jack-o'-lantern with single gap tooth
+        k.moveTo(X(-42), Y(-6)); k.quadraticCurveTo(X(-26), Y(-32), X(-10), Y(-6)); k.quadraticCurveTo(X(-26), Y(-17), X(-42), Y(-6)); k.closePath();
+        k.moveTo(X(10), Y(-6)); k.quadraticCurveTo(X(26), Y(-32), X(42), Y(-6)); k.quadraticCurveTo(X(26), Y(-17), X(10), Y(-6)); k.closePath();
+        k.moveTo(X(-8), Y(9)); k.quadraticCurveTo(X(0), Y(-5), X(8), Y(9)); k.closePath();
+        k.moveTo(X(-42), Y(16));
+        k.quadraticCurveTo(X(-24), Y(22), X(-11), Y(22));
+        k.lineTo(X(-9), Y(33)); k.lineTo(X(4), Y(33)); k.lineTo(X(6), Y(22));
+        k.quadraticCurveTo(X(24), Y(22), X(42), Y(16));
+        k.quadraticCurveTo(X(26), Y(46), X(0), Y(46));
+        k.quadraticCurveTo(X(-26), Y(46), X(-42), Y(16));
+        k.closePath();
+      } else if (vi === 3) {
+        // sly crooked witchy jack-o'-lantern
+        k.moveTo(X(-40), Y(-8)); k.quadraticCurveTo(X(-24), Y(-27), X(-10), Y(-10)); k.quadraticCurveTo(X(-25), Y(-15), X(-40), Y(-8)); k.closePath();
+        k.moveTo(X(10), Y(-11)); k.lineTo(X(24), Y(-34)); k.lineTo(X(40), Y(-12)); k.closePath();
+        k.moveTo(X(-6), Y(7)); k.lineTo(X(2), Y(-6)); k.lineTo(X(8), Y(8)); k.closePath();
+        k.moveTo(X(-42), Y(19));
+        k.quadraticCurveTo(X(-20), Y(27), X(-8), Y(18));
+        k.lineTo(X(-4), Y(29)); k.lineTo(X(6), Y(27)); k.lineTo(X(9), Y(17));
+        k.quadraticCurveTo(X(26), Y(20), X(42), Y(10));
+        k.quadraticCurveTo(X(28), Y(43), X(2), Y(45));
+        k.quadraticCurveTo(X(-25), Y(45), X(-42), Y(19));
         k.closePath();
       } else {
-        // cheerful curved crescent eyes + rounded mouth with single tooth
-        k.moveTo(cx - 22, cy - 3); k.quadraticCurveTo(cx - 14, cy - 18, cx - 6, cy - 3); k.closePath();
-        k.moveTo(cx + 6, cy - 3); k.quadraticCurveTo(cx + 14, cy - 18, cx + 22, cy - 3); k.closePath();
-        k.moveTo(cx - 4, cy + 5); k.lineTo(cx, cy - 1); k.lineTo(cx + 4, cy + 5); k.closePath();
-        k.moveTo(cx - 22, cy + 10);
-        k.lineTo(cx - 6, cy + 12); k.lineTo(cx - 3, cy + 17); k.lineTo(cx + 3, cy + 17);
-        k.lineTo(cx + 6, cy + 12); k.lineTo(cx + 22, cy + 10);
-        k.quadraticCurveTo(cx + 12, cy + 23, cx, cy + 23);
-        k.quadraticCurveTo(cx - 12, cy + 23, cx - 22, cy + 10);
+        // pale heirloom ghostly expression (arched spooky eyes + wavy mouth)
+        k.moveTo(X(-38), Y(-7)); k.quadraticCurveTo(X(-36), Y(-33), X(-22), Y(-33)); k.quadraticCurveTo(X(-10), Y(-31), X(-11), Y(-7)); k.quadraticCurveTo(X(-24), Y(-12), X(-38), Y(-7)); k.closePath();
+        k.moveTo(X(11), Y(-7)); k.quadraticCurveTo(X(10), Y(-31), X(22), Y(-33)); k.quadraticCurveTo(X(36), Y(-33), X(38), Y(-7)); k.quadraticCurveTo(X(24), Y(-12), X(11), Y(-7)); k.closePath();
+        k.moveTo(X(-7), Y(7)); k.lineTo(X(0), Y(-4)); k.lineTo(X(7), Y(7)); k.closePath();
+        k.moveTo(X(-38), Y(20));
+        k.quadraticCurveTo(X(-24), Y(12), X(-14), Y(22));
+        k.quadraticCurveTo(X(0), Y(13), X(14), Y(22));
+        k.quadraticCurveTo(X(26), Y(12), X(38), Y(20));
+        k.quadraticCurveTo(X(26), Y(44), X(14), Y(38));
+        k.quadraticCurveTo(X(0), Y(47), X(-14), Y(38));
+        k.quadraticCurveTo(X(-26), Y(44), X(-38), Y(20));
         k.closePath();
       }
     };
-    traceFace(bg);
-    bg.fillStyle = '#240c06';
-    bg.fill();
-    bg.strokeStyle = '#62220c';
-    bg.lineWidth = 1.6;
-    bg.stroke();
 
-    traceFace(gg);
-    const fgr = gg.createRadialGradient(cx, cy + 8, 2, cx, cy + 4, 34);
-    fgr.addColorStop(0, '#fffce0');
-    fgr.addColorStop(0.55, '#ffbe3b');
-    fgr.addColorStop(1, '#ff6a08');
-    gg.fillStyle = fgr;
-    gg.fill();
+    const drawSmallLeaf = (k: CanvasRenderingContext2D, lx: number, ly: number, ang: number, sc: number, side: number) => {
+      k.save();
+      k.translate(lx, ly);
+      k.rotate(ang);
+      k.scale(side * sc, sc);
+      k.beginPath();
+      k.moveTo(0, 0);
+      k.quadraticCurveTo(10, -14, 24, -10);
+      k.quadraticCurveTo(18, -3, 28, 1);
+      k.quadraticCurveTo(16, 8, 18, 14);
+      k.quadraticCurveTo(8, 10, 0, 0);
+      k.closePath();
+      const lg = k.createLinearGradient(0, -10, 26, 12);
+      lg.addColorStop(0, '#c86e28');
+      lg.addColorStop(0.55, '#96421a');
+      lg.addColorStop(1, '#582214');
+      k.fillStyle = lg;
+      k.fill();
+      k.strokeStyle = 'rgba(46,16,10,0.65)';
+      k.lineWidth = 1.4;
+      k.stroke();
+      k.beginPath();
+      k.moveTo(1, 0);
+      k.quadraticCurveTo(13, -1, 24, 0);
+      k.strokeStyle = 'rgba(240,178,96,0.45)';
+      k.lineWidth = 1.2;
+      k.stroke();
+      k.restore();
+    };
 
-    pumpkinTex.push(uploadCanvas(bc));
-    pumpkinGlowTex.push(uploadCanvas(gc));
+    for (let vi = 0; vi < PUMPKIN_SPECS.length; vi++) {
+      const sp = PUMPKIN_SPECS[vi];
+      const [bc, bg] = makeCanvas(256, 256);
+      const [gc, gg] = makeCanvas(256, 256);
+      const cx = 128;
+      const {pts, cy} = buildContour(cx, 224 - sp.ry, sp.rx, sp.ry, sp.lobes);
+      const pr = rng(9011 + vi * 137);
+
+      // 1. Optional dried autumn leaf tucked beside resting base
+      if (sp.leaf !== 0) {
+        drawSmallLeaf(bg, cx + sp.leaf * (sp.rx * 0.72), 219, sp.leaf > 0 ? 0.18 : -0.18, 0.92, sp.leaf);
+      }
+
+      // 2. Sculpted pumpkin body + per-lobe 3D shading
+      bg.save();
+      traceContour(bg, pts);
+      bg.clip();
+
+      // base volume fill
+      const baseG = bg.createRadialGradient(cx - sp.rx * 0.35, cy - sp.ry * 0.35, sp.rx * 0.08, cx + sp.rx * 0.2, cy + sp.ry * 0.2, sp.rx * 1.35);
+      baseG.addColorStop(0, sp.pal.lit);
+      baseG.addColorStop(0.55, sp.pal.mid);
+      baseG.addColorStop(0.88, sp.pal.shade);
+      baseG.addColorStop(1, sp.pal.deep);
+      bg.fillStyle = baseG;
+      bg.fillRect(0, 0, 256, 256);
+
+      // individual lobes painted back-to-front for spherical rib relief
+      const halfN = Math.floor(sp.lobes / 2);
+      const order: number[] = [];
+      for (let d = halfN; d >= 1; d--) { order.push(-d, d); }
+      order.push(0);
+      for (const k of order) {
+        const u0 = (2 * k - 1) / sp.lobes, u1 = (2 * k + 1) / sp.lobes;
+        const xL = cx + sp.rx * Math.sin(clamp(u0, -1, 1) * Math.PI * 0.5);
+        const xR = cx + sp.rx * Math.sin(clamp(u1, -1, 1) * Math.PI * 0.5);
+        const dxL = xL - cx, dxR = xR - cx;
+        const xM = (xL + xR) * 0.5;
+        const hw = Math.max(8, (xR - xL) * 0.54);
+        const sideT = clamp((k + halfN) / Math.max(1, sp.lobes - 1), 0, 1);
+        const ryL = sp.ry * 1.03;
+
+        bg.save();
+        bg.beginPath();
+        bg.moveTo(cx, cy - ryL);
+        bg.bezierCurveTo(cx + dxR * 1.34, cy - ryL * 0.55, cx + dxR * 1.34, cy + ryL * 0.55, cx, cy + ryL);
+        bg.bezierCurveTo(cx + dxL * 1.34, cy + ryL * 0.55, cx + dxL * 1.34, cy - ryL * 0.55, cx, cy - ryL);
+        bg.closePath();
+        bg.clip();
+
+        const lg = bg.createRadialGradient(
+          xM - hw * 0.32, cy - sp.ry * 0.34, hw * 0.1,
+          xM + hw * 0.25, cy + sp.ry * 0.18, Math.max(hw * 2.1, sp.ry * 1.08),
+        );
+        lg.addColorStop(0, sideT < 0.45 ? sp.pal.hi : sp.pal.lit);
+        lg.addColorStop(0.42, sideT < 0.65 ? sp.pal.lit : sp.pal.mid);
+        lg.addColorStop(0.82, sideT < 0.5 ? sp.pal.mid : sp.pal.shade);
+        lg.addColorStop(1, sp.pal.deep);
+        bg.globalAlpha = 0.80;
+        bg.fillStyle = lg;
+        bg.fillRect(0, 0, 256, 256);
+
+        // warm upper-left catchlight on sunlit ribs
+        if (k <= 0) {
+          const hg = bg.createRadialGradient(xM - hw * 0.22, cy - sp.ry * 0.36, 1, xM - hw * 0.15, cy - sp.ry * 0.26, hw * 1.15);
+          hg.addColorStop(0, 'rgba(255,244,200,0.34)');
+          hg.addColorStop(1, 'rgba(255,244,200,0)');
+          bg.globalAlpha = k === -1 ? 0.95 : 0.72;
+          bg.fillStyle = hg;
+          bg.fillRect(0, 0, 256, 256);
+        }
+        bg.restore();
+
+        // soft shadowed meridian crease between ribs + subtle sunlit ridge highlight
+        if (k !== 0) {
+          const creaseX = k < 0 ? xR : xL;
+          const rxM = Math.max(4, Math.abs(creaseX - cx));
+          const a0 = k < 0 ? Math.PI * 0.56 : -Math.PI * 0.44;
+          const a1 = k < 0 ? Math.PI * 1.44 : Math.PI * 0.44;
+          bg.save();
+          bg.strokeStyle = sp.pal.crease;
+          bg.globalAlpha = 0.36;
+          bg.lineWidth = 4.2;
+          bg.beginPath();
+          bg.ellipse(cx, cy, rxM, sp.ry * 1.02, 0, a0, a1);
+          bg.stroke();
+          bg.strokeStyle = 'rgba(255,236,180,0.22)';
+          bg.globalAlpha = k < 0 ? 0.9 : 0.48;
+          bg.lineWidth = 1.9;
+          bg.beginPath();
+          bg.ellipse(cx - 2.0, cy - 1.5, rxM, sp.ry * 0.99, 0, a0 + 0.08, a1 - 0.08);
+          bg.stroke();
+          bg.restore();
+        }
+      }
+
+      // warm bounced ground light along bottom curve
+      const bounce = bg.createLinearGradient(0, 224 - sp.ry * 0.45, 0, 226);
+      bounce.addColorStop(0, 'rgba(255,175,85,0)');
+      bounce.addColorStop(0.65, 'rgba(255,175,85,0.16)');
+      bounce.addColorStop(1, 'rgba(42,14,12,0.45)');
+      bg.fillStyle = bounce;
+      bg.fillRect(0, 224 - sp.ry * 0.5, 256, sp.ry * 0.6);
+
+      // heirloom mottled shoulder tint + organic painterly speckles
+      if (sp.mottle) {
+        const mg = bg.createRadialGradient(cx, cy - sp.ry * 0.85, 4, cx, cy - sp.ry * 0.6, sp.rx * 0.65);
+        mg.addColorStop(0, vi === 4 ? 'rgba(164,174,132,0.34)' : 'rgba(92,118,54,0.38)');
+        mg.addColorStop(1, 'rgba(92,118,54,0)');
+        bg.fillStyle = mg;
+        bg.fillRect(0, 0, 256, 256);
+      }
+      for (let i = 0; i < 24; i++) {
+        const fx = cx + (pr() - 0.5) * sp.rx * 1.65;
+        const fy = cy + (pr() - 0.5) * sp.ry * 1.45;
+        const fr = 1.4 + pr() * 3.8;
+        bg.fillStyle = pr() < 0.55 ? 'rgba(255,232,175,0.13)' : 'rgba(66,22,12,0.14)';
+        bg.beginPath();
+        bg.ellipse(fx, fy, fr * 0.8, fr * 1.4, (pr() - 0.5) * 0.4, 0, Math.PI * 2);
+        bg.fill();
+      }
+
+      // stem basin shadow at top dip
+      const topY = cy - sp.ry + 6;
+      const basinG = bg.createRadialGradient(cx, topY + 2, 2, cx, topY + 6, 32);
+      basinG.addColorStop(0, 'rgba(32,12,10,0.62)');
+      basinG.addColorStop(1, 'rgba(32,12,10,0)');
+      bg.fillStyle = basinG;
+      bg.fillRect(cx - 38, topY - 24, 76, 56);
+      bg.restore();
+
+      // subtle anime rim contour (heavier on lower/right shadow edge)
+      bg.strokeStyle = sp.pal.rim;
+      bg.globalAlpha = 0.52;
+      bg.lineWidth = 2.0;
+      traceContour(bg, pts);
+      bg.stroke();
+      bg.globalAlpha = 1;
+
+      // 3. Curly pumpkin vine tendril + sculptural woody stem
+      const stemBaseY = cy - sp.ry + 10;
+      if (sp.tendril) {
+        const dir = sp.stemLean >= 0 ? -1 : 1;
+        bg.save();
+        bg.strokeStyle = '#4e5f28';
+        bg.lineWidth = 2.6;
+        bg.lineCap = 'round';
+        bg.beginPath();
+        bg.moveTo(cx + dir * 6, stemBaseY - 4);
+        bg.bezierCurveTo(
+          cx + dir * 24, stemBaseY - 16,
+          cx + dir * 34, stemBaseY - 4,
+          cx + dir * 26, stemBaseY + 6,
+        );
+        bg.bezierCurveTo(
+          cx + dir * 18, stemBaseY + 13,
+          cx + dir * 15, stemBaseY + 2,
+          cx + dir * 24, stemBaseY + 1,
+        );
+        bg.stroke();
+        bg.strokeStyle = 'rgba(176,196,104,0.45)';
+        bg.lineWidth = 1.1;
+        bg.stroke();
+        bg.restore();
+      }
+
+      // woody ridged stem gripping the basin
+      const tipX = cx + sp.stemLean, tipY = stemBaseY - sp.stemH;
+      bg.save();
+      bg.beginPath();
+      bg.moveTo(cx - 12, stemBaseY + 4);
+      bg.quadraticCurveTo(cx - 8, stemBaseY - sp.stemH * 0.45, tipX - 6, tipY);
+      bg.lineTo(tipX + 6, tipY - 2);
+      bg.quadraticCurveTo(cx + 8, stemBaseY - sp.stemH * 0.4, cx + 13, stemBaseY + 4);
+      bg.quadraticCurveTo(cx + 4, stemBaseY + 7, cx, stemBaseY + 5);
+      bg.quadraticCurveTo(cx - 5, stemBaseY + 7, cx - 12, stemBaseY + 4);
+      bg.closePath();
+      const sg = bg.createLinearGradient(cx - 12, stemBaseY, cx + 12, stemBaseY);
+      sg.addColorStop(0, '#787e42');
+      sg.addColorStop(0.45, '#52572a');
+      sg.addColorStop(1, '#2b2818');
+      bg.fillStyle = sg;
+      bg.fill();
+      bg.strokeStyle = '#231d12';
+      bg.lineWidth = 1.6;
+      bg.stroke();
+      // bark ridge highlight + cut stem tip
+      bg.strokeStyle = 'rgba(182,190,114,0.52)';
+      bg.lineWidth = 1.6;
+      bg.beginPath();
+      bg.moveTo(cx - 5, stemBaseY + 2);
+      bg.quadraticCurveTo(cx - 4, stemBaseY - sp.stemH * 0.45, tipX - 2, tipY + 1);
+      bg.stroke();
+      bg.fillStyle = '#b4a26a';
+      bg.beginPath();
+      bg.ellipse(tipX, tipY - 1, 6.2, 2.8, -0.18, 0, Math.PI * 2);
+      bg.fill();
+      bg.strokeStyle = '#38301c';
+      bg.lineWidth = 1.2;
+      bg.stroke();
+      bg.restore();
+
+      // 4. Carved face with 3D rind wall bevel & matching candlelight mask
+      if (sp.carved) {
+        // daytime body: cut flesh wall + recessed dark interior
+        bg.save();
+        traceFace(bg, vi, cx, cy, sp.rx, sp.ry);
+        bg.clip();
+        const fg = bg.createLinearGradient(0, cy - 34, 0, cy + 48);
+        fg.addColorStop(0, sp.pal.flesh);
+        fg.addColorStop(1, sp.pal.fleshHi);
+        bg.fillStyle = fg;
+        bg.fillRect(0, 0, 256, 256);
+
+        // inner dark cavity shifted slightly upward & inward toward cx to reveal bottom & outer rind thickness
+        bg.save();
+        bg.translate(cx, cy);
+        bg.scale(0.92, 0.96);
+        bg.translate(-cx, -cy - 3.0);
+        traceFace(bg, vi, cx, cy, sp.rx, sp.ry);
+        const cg = bg.createRadialGradient(cx, cy + 16, 4, cx, cy + 10, 62);
+        cg.addColorStop(0, '#2a0d08');
+        cg.addColorStop(1, '#140404');
+        bg.fillStyle = cg;
+        bg.fill();
+        bg.restore();
+        bg.restore();
+
+        // crisp carved rim contour
+        bg.save();
+        traceFace(bg, vi, cx, cy, sp.rx, sp.ry);
+        bg.strokeStyle = sp.pal.rim;
+        bg.globalAlpha = 0.62;
+        bg.lineWidth = 1.8;
+        bg.lineJoin = 'round';
+        bg.stroke();
+        bg.restore();
+
+        // emissive night candlelight mask: soft subsurface rim bleed + glowing bevel + flame hotspot
+        gg.save();
+        traceContour(gg, pts);
+        gg.clip();
+        traceFace(gg, vi, cx, cy, sp.rx, sp.ry);
+        gg.lineJoin = 'round';
+        gg.strokeStyle = 'rgba(255,104,14,0.18)';
+        gg.lineWidth = 11;
+        gg.stroke();
+        gg.strokeStyle = 'rgba(255,164,44,0.30)';
+        gg.lineWidth = 4.5;
+        gg.stroke();
+        gg.restore();
+
+        gg.save();
+        traceFace(gg, vi, cx, cy, sp.rx, sp.ry);
+        gg.clip();
+        // warm glowing cut-flesh bevel
+        gg.fillStyle = '#ff7210';
+        gg.fillRect(0, 0, 256, 256);
+        // blazing inner candle cavity
+        gg.save();
+        gg.translate(cx, cy);
+        gg.scale(0.92, 0.96);
+        gg.translate(-cx, -cy - 3.0);
+        traceFace(gg, vi, cx, cy, sp.rx, sp.ry);
+        const fgr = gg.createRadialGradient(cx, cy + 18, 3, cx, cy + 10, 66);
+        fgr.addColorStop(0, '#fffef2');
+        fgr.addColorStop(0.30, '#ffe376');
+        fgr.addColorStop(0.68, '#ff9c22');
+        fgr.addColorStop(1, '#ff5608');
+        gg.fillStyle = fgr;
+        gg.fill();
+        gg.restore();
+        // hot candle core centered low inside the mouth/nose
+        const flame = gg.createRadialGradient(cx, cy + 20, 1, cx, cy + 20, 34);
+        flame.addColorStop(0, 'rgba(255,255,238,0.68)');
+        flame.addColorStop(1, 'rgba(255,220,120,0)');
+        gg.fillStyle = flame;
+        gg.fillRect(0, 0, 256, 256);
+        gg.restore();
+
+        pumpkinGlowTex.push(uploadCanvas(gc));
+      } else {
+        pumpkinGlowTex.push(null);
+      }
+
+      pumpkinTex.push(uploadCanvas(bc));
+    }
   }
 
   // 4-frame animated bat sprite strip (256 x 64, white mask tinted per TOD)
@@ -1881,6 +2229,8 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
   const forceBats = Q.get('bats') === '1';
   const forceBirds = Q.get('birds') === '1';
   const forceRainbow = Q.get('rainbow') === '1';
+  const forceFireworks = Q.get('fireworks') === '1';
+  const forceFinale = Q.get('finale') === '1' || Q.get('midnight') === '1';
   let wildlifeEnabled = Q.get('wildlife') !== '0';
   let rainMemory = 0;
   function setGlobals(t: number, p: number, z: number, bandCx: number, bandA: number, sunX: number, sunY: number, tod: TOD, wx: WeatherState) {
@@ -2370,15 +2720,15 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
     B.em = 0;
   }
 
-  // fireflies: tiny lanterns drifting over the meadow (Halloween amber, Christmas champagne, icy winter)
+  // fireflies: tiny lanterns drifting over the meadow (Halloween amber, Christmas/New Year champagne, icy winter)
   function emitFireflies(cmds: Cmd[], tod: TOD, t: number, p: number, near: boolean) {
     if (tod.fireflies < 0.01) return;
     B.em = 1;
     const f = B.n;
-    const isXmas = Scene.season === 'christmas', isHallow = Scene.season === 'halloween', isWin = isWinterLike(Scene.season);
-    const cr = (isXmas || isHallow) ? 1.0 : isWin ? 0.78 : 0.72;
-    const cg = isHallow ? 0.62 : isXmas ? 0.90 : isWin ? 0.92 : 1.0;
-    const cb = isHallow ? 0.22 : isXmas ? 0.65 : isWin ? 1.0 : 0.38;
+    const isXmas = Scene.season === 'christmas', isHallow = Scene.season === 'halloween', isWin = isWinterLike(Scene.season), isNY = Scene.season === 'newyear';
+    const cr = (isXmas || isHallow || isNY) ? 1.0 : isWin ? 0.78 : 0.72;
+    const cg = isHallow ? 0.62 : isNY ? 0.92 : isXmas ? 0.90 : isWin ? 0.92 : 1.0;
+    const cb = isHallow ? 0.22 : isNY ? 0.54 : isXmas ? 0.65 : isWin ? 1.0 : 0.38;
     for (const F of flies) {
       const k = clamp((F.y - HOR) / (H - HOR));
       if ((k > 0.42) !== near) continue;
@@ -2391,14 +2741,15 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
       const glow = 0.05 + 0.95 * sstep(0, 0.1, b) * (1 - sstep(0.22, 0.5, b));
       const s = F.s * (0.7 + 1.5 * k), a = tod.fireflies * glow;
       B.pushRot(x, y, 0, 26 * s, 26 * s, 0, 0, 1, 1, cr, cg, cb, a * 0.28);
-      B.pushRot(x, y, 0, 5 * s, 5 * s, 0, 0, 1, 1, 1, isXmas ? 0.98 : 1, isWin ? 0.95 : 0.75, a);
+      B.pushRot(x, y, 0, 5 * s, 5 * s, 0, 0, 1, 1, 1, (isXmas || isNY) ? 0.98 : 1, isWin ? 0.95 : 0.75, a);
     }
     spriteCmd(cmds, moteTex, f, true);
     B.em = 0;
   }
 
   function emitChristmasSnowGlow(cmds: Cmd[], tod: TOD, t: number, p: number) {
-    if (Scene.season !== 'christmas') return;
+    if (Scene.season !== 'christmas' && Scene.season !== 'newyear') return;
+    const isNY = Scene.season === 'newyear';
     const glow = clamp(1 - tod.day * 0.85, 0.08, 1);
     B.em = 1;
     const f = B.n;
@@ -2408,49 +2759,60 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
       if (x < -800 || x > W + 800) continue;
       const pulse = 0.92 + 0.08 * Math.sin(t * 2.1 + T.ph);
       const gw = T.cr * 2.2 * T.m, gh = Math.max(28, 56 * T.m);
-      B.pushRot(x, T.base + 8 * T.m, 0, gw, gh, 0, 0, 1, 1, 1.0, 0.72, 0.34, (0.1 + 0.24 * glow) * pulse);
+      B.pushRot(x, T.base + 8 * T.m, 0, gw, gh, 0, 0, 1, 1, 1.0, isNY ? 0.80 : 0.72, isNY ? 0.42 : 0.34, (isNY ? 0.06 + 0.16 * glow : 0.1 + 0.24 * glow) * pulse);
     }
     spriteCmd(cmds, moteTex, f, true);
     B.em = 0;
   }
 
-  function emitPumpkins(cmds: Cmd[], tod: TOD, t: number, p: number, layer: 'L23' | 'L1') {
+  function emitPumpkins(cmds: Cmd[], tod: TOD, t: number, p: number, layer: 'L23' | 'L2' | 'L1') {
     const list = (Scene.pumpkins ?? []) as Pumpkin[];
     if (!list.length) return;
-    const nightK = clamp(1 - tod.day * 0.85, 0.14, 1);
+    const nightK = clamp(1 - tod.day * 0.94, 0, 1);
+    const glowVis = sstep(0.05, 0.85, nightK);
     for (const P of list) {
       if (P.layer !== layer) continue;
       const x = P.x - PAN * P.par * p;
-      if (x < -140 || x > W + 140) continue;
-      const sz = 68 * P.s, cy = P.y - sz * 0.32;
-      const flick = 0.86 + 0.14 * Math.sin(t * 7.2 + P.ph) * Math.cos(t * 11.4 + P.ph * 1.7);
+      if (x < -160 || x > W + 160) continue;
+      const sz = 74 * P.s;
+      const cs = Math.cos(P.rot), sn = Math.sin(P.rot);
+      const cy = P.y - sz * 0.29;
+      const glowTex = pumpkinGlowTex[P.variant];
+      const gust = Math.max(0, wind(x, t));
+      const flick = 0.85
+        + 0.08 * Math.sin(t * 2.3 + P.ph)
+        + 0.07 * Math.sin(t * 7.1 + P.ph * 1.7) * Math.cos(t * 11.4 + P.ph * 0.9)
+        - 0.05 * gust * (0.5 + 0.5 * Math.sin(t * 13.8 + P.ph));
 
       // contact shadow + warm candlelight spill on the ground
       const fs = B.n;
-      B.pushRot(x + sz * 0.06, P.y + sz * 0.02, 0, sz * 1.1, sz * 0.32, 0, 0, 1, 1, 1, 1, 1, 0.45);
+      B.pushRot(x + sz * 0.04, P.y + sz * 0.02, 0, sz * 0.92, sz * 0.26, 0, 0, 1, 1, 1, 1, 1, 0.48);
       spriteCmd(cmds, shadowT, fs, false);
 
-      B.em = 1;
-      const fg = B.n;
-      B.pushRot(x, P.y + sz * 0.04, 0, sz * 2.1, sz * 0.72, 0, 0, 1, 1, 1.0, 0.56, 0.14, (0.12 + 0.38 * nightK) * flick);
-      spriteCmd(cmds, moteTex, fg, true);
-      B.em = 0;
+      if (glowTex && glowVis > 0.01) {
+        B.em = 1;
+        const fg = B.n;
+        B.pushRot(x, P.y + sz * 0.05, 0, sz * 2.15, sz * 0.74, 0, 0, 1, 1, 1.0, 0.52, 0.12, (0.06 + 0.40 * glowVis) * flick);
+        spriteCmd(cmds, moteTex, fg, true);
+        B.em = 0;
+      }
 
-      // ribbed pumpkin body (day/night graded)
+      // sculptural lobed pumpkin body (day/night graded, resting flush on P.y)
       const fb = B.n;
-      const u0 = P.flip ? 1 : 0, u1 = P.flip ? 0 : 1;
-      B.pushRot(x, cy, 0, sz, sz, u0, 0, u1, 1, 1, 1, 1, 1);
+      B.pushPivot(x, P.y, cs, sn, -sz * 0.5, -sz * 0.875, sz, sz, 0, 0, 1, 1, 1, 1, 1, 1);
       spriteCmd(cmds, pumpkinTex[P.variant], fb, false);
 
-      // flickering emissive carved jack-o'-lantern face + subtle orange halo
-      B.em = 1;
-      const ff = B.n;
-      B.pushRot(x, cy, 0, sz, sz, u0, 0, u1, 1, 1.0, 0.96, 0.85, (0.48 + 0.52 * nightK) * flick);
-      spriteCmd(cmds, pumpkinGlowTex[P.variant], ff, true);
-      const fh = B.n;
-      B.pushRot(x, cy + sz * 0.04, 0, sz * 1.45, sz * 1.25, 0, 0, 1, 1, 1.0, 0.54, 0.12, (0.08 + 0.24 * nightK) * flick);
-      spriteCmd(cmds, moteTex, fh, true);
-      B.em = 0;
+      // flickering emissive carved jack-o'-lantern face + warm ambient halo
+      if (glowTex && glowVis > 0.01) {
+        B.em = 1;
+        const ff = B.n;
+        B.pushPivot(x, P.y, cs, sn, -sz * 0.5, -sz * 0.875, sz, sz, 0, 0, 1, 1, 1.0, 0.96, 0.86, clamp((0.16 + 0.92 * glowVis) * flick, 0, 1));
+        spriteCmd(cmds, glowTex, ff, true);
+        const fh = B.n;
+        B.pushRot(x, cy + sz * 0.02, 0, sz * 1.42, sz * 1.22, 0, 0, 1, 1, 1.0, 0.54, 0.12, (0.05 + 0.27 * glowVis) * flick);
+        spriteCmd(cmds, moteTex, fh, true);
+        B.em = 0;
+      }
     }
   }
 
@@ -2772,6 +3134,233 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
     B.em = 0;
   }
 
+  type RGB3 = [number, number, number];
+  const FW_PALS: [RGB3, RGB3][] = [
+    [[1.0, 0.90, 0.50], [1.0, 0.56, 0.16]], // champagne gold -> amber
+    [[0.95, 0.98, 1.0], [0.52, 0.78, 1.0]], // pearl silver -> ice blue
+    [[1.0, 0.72, 0.80], [1.0, 0.88, 0.56]], // rose gold -> champagne
+    [[0.44, 1.0, 0.70], [1.0, 0.86, 0.42]], // emerald mint -> gold
+    [[0.82, 0.58, 1.0], [0.96, 0.94, 1.0]], // lavender violet -> pearl
+    [[1.0, 0.46, 0.38], [1.0, 0.84, 0.42]], // ruby coral -> gold
+  ];
+  function emitFireworks(cmds: Cmd[], tod: TOD, ov: number, wx: WeatherState, t: number, p: number) {
+    if (Scene.season !== 'newyear' && !forceFireworks) return;
+    const vis = (forceFireworks ? 1 : sstep(4.5, -2.5, tod.el)) * (1 - ov * 0.45);
+    if (vis < 0.01) return;
+
+    const finale = forceFinale || isNewYearMidnightWindow();
+    const SL = finale ? 2.4 : 3.6;
+    const s0 = Math.floor(t / SL);
+    const motes: {x: number; y: number; w: number; h: number; c: RGB3; a: number}[] = [];
+    const streaks: {x: number; y: number; ang: number; w: number; h: number; c: RGB3; a: number}[] = [];
+    const starsQ: {x: number; y: number; sz: number; c: RGB3; a: number}[] = [];
+    const glints: {x: number; y: number; sz: number; c: RGB3; a: number}[] = [];
+    const skyShift = -PAN * 0.05 * p;
+    const windCarry = 16 * wx.windScale;
+    const mix = (a: number, b: number, u: number) => a + (b - a) * u;
+
+    for (let s = s0 - 2; s <= s0; s++) {
+      if (!finale && hsh(s * 1.79 + 2.3) < 0.14) continue;
+      const nShells = finale
+        ? (hsh(s * 3.13 + 1.1) < 0.45 ? 3 : 2)
+        : (hsh(s * 3.13 + 1.1) < 0.42 ? 2 : 1);
+
+      for (let j = 0; j < nShells; j++) {
+        const id = s * 13 + j * 7;
+        const st = s * SL + j * (finale ? 0.55 : 0.95) + hsh(id * 2.41 + 0.7) * (SL * 0.42);
+        const kindRaw = hsh(id * 5.17 + 3.1);
+        const kind = finale && kindRaw > 0.62 ? 2
+          : kindRaw < 0.28 ? 0
+          : kindRaw < 0.50 ? 1
+          : kindRaw < 0.70 ? 2
+          : kindRaw < 0.85 ? 3
+          : 4;
+        const riseDur = 0.85 + hsh(id * 6.31 + 1.9) * 0.38;
+        const burstDur = (kind === 2 ? 3.2 : 2.3) + hsh(id * 7.73 + 4.1) * 0.65;
+        const age = t - st;
+        if (age < 0 || age > riseDur + burstDur) continue;
+
+        const zone = hsh(id * 9.13 + 2.7);
+        const xStart = zone < 0.32
+          ? 160 + hsh(id * 11.7 + 1) * 310
+          : zone < 0.88
+            ? 960 + hsh(id * 11.7 + 1) * 800
+            : 560 + hsh(id * 11.7 + 1) * 340;
+        const dxLaunch = (hsh(id * 13.1 + 5) - 0.5) * 90;
+        const bx = xStart + dxLaunch;
+        const by = zone >= 0.88
+          ? 90 + hsh(id * 15.3 + 2) * 85
+          : 110 + hsh(id * 15.3 + 2) * 180;
+        const palIdx = kind === 2 ? 0 : Math.floor(hsh(id * 17.9 + 6) * FW_PALS.length);
+        const [c0, c1] = FW_PALS[palIdx];
+
+        if (age < riseDur) {
+          const u = age / riseDur;
+          const arcBias = (hsh(id * 19.3 + 8) - 0.5) * 28;
+          const posAt = (uu: number): [number, number] => {
+            const e = 1 - Math.pow(1 - uu, 2.15);
+            return [
+              xStart + dxLaunch * uu + Math.sin(uu * Math.PI) * arcBias + skyShift,
+              (HOR + 18) + (by - (HOR + 18)) * e,
+            ];
+          };
+          const [rx, ry] = posAt(u);
+          const fadeIn = sstep(0, 0.08, u);
+          const ha = fadeIn * vis;
+          motes.push({x: rx, y: ry, w: 30, h: 30, c: c0, a: 0.42 * ha});
+          starsQ.push({x: rx, y: ry, sz: 9.5, c: [1.0, 0.97, 0.88], a: 0.95 * ha});
+          for (let k = 1; k <= 12; k++) {
+            const ut = u - k * 0.022;
+            if (ut <= 0) continue;
+            const [tx, ty] = posAt(ut);
+            const jx = (hsh(k * 4.7 + id) - 0.5) * (2 + k * 0.7);
+            const jy = k * 1.1;
+            const ta = (1 - k / 13) * fadeIn * vis * 0.78;
+            starsQ.push({x: tx + jx, y: ty + jy, sz: Math.max(2.2, 6.2 - k * 0.34), c: [1.0, 0.86, 0.52], a: ta});
+          }
+          continue;
+        }
+
+        const bAge = age - riseDur;
+        const bu = clamp(bAge / burstDur);
+        const burstX = bx + skyShift;
+        const scale = (0.85 + hsh(id * 21.1 + 3) * 0.38) * (kind === 2 ? 1.12 : 1.0);
+        const flashEnv = Math.exp(-bAge * 5.6) * sstep(0, 0.025, bAge);
+        if (flashEnv > 0.008) {
+          motes.push({x: burstX, y: by, w: 720 * scale, h: 720 * scale, c: c0, a: 0.16 * flashEnv * vis});
+          motes.push({x: burstX, y: by, w: 230 * scale, h: 230 * scale, c: [1.0, 0.98, 0.90], a: 0.65 * flashEnv * vis});
+        }
+
+        const drag = kind === 2 ? 1.32 : 1.68;
+        const grav = kind === 2 ? 156 : 94;
+        const dtTrail = kind === 2 ? 0.135 : 0.095;
+        const baseV = (kind === 2 ? 250 : 285) * scale;
+        const count = kind === 0 ? 54 : kind === 1 ? 60 : kind === 2 ? 50 : kind === 3 ? 48 : 46;
+        const tiltA = (hsh(id * 23.7 + 4) - 0.5) * 0.9;
+        const tiltB = 0.36 + hsh(id * 25.1 + 9) * 0.38;
+        const goldenAngle = 2.3999632;
+
+        const sparkAt = (vx: number, vy: number, tau: number): [number, number] => {
+          const df = (1 - Math.exp(-drag * tau)) / drag;
+          return [
+            burstX + vx * df + windCarry * tau * tau * 0.45,
+            by + vy * df + 0.5 * grav * tau * tau,
+          ];
+        };
+
+        for (let k = 0; k < count; k++) {
+          const sh = id * 101 + k * 3.7;
+          let dirX = 0, dirY = 0, dirZ = 0, spdMul = 1;
+          let col0 = c0, col1 = c1;
+
+          if (kind === 1 && k >= 40) {
+            const kk = k - 40;
+            const ang = (kk / 20) * Math.PI * 2 + hsh(sh) * 0.22;
+            dirX = Math.cos(ang);
+            dirY = Math.sin(ang);
+            dirZ = (hsh(sh + 1) - 0.5) * 0.3;
+            spdMul = 0.54 + hsh(sh + 2) * 0.10;
+            col0 = c1; col1 = c0;
+          } else if (kind === 3 && k < 34) {
+            const ang = (k / 34) * Math.PI * 2 + hsh(sh) * 0.08;
+            const rx = Math.cos(ang), ry = Math.sin(ang) * tiltB;
+            dirX = rx * Math.cos(tiltA) - ry * Math.sin(tiltA);
+            dirY = rx * Math.sin(tiltA) + ry * Math.cos(tiltA);
+            dirZ = Math.sin(ang) * 0.25;
+            spdMul = 0.94 + hsh(sh + 2) * 0.10;
+          } else if (kind === 3) {
+            const kk = k - 34;
+            const z = 1 - (2 * kk + 1) / 14;
+            const rad = Math.sqrt(Math.max(0, 1 - z * z));
+            const th = kk * goldenAngle + hsh(sh) * 0.4;
+            dirX = Math.cos(th) * rad;
+            dirY = Math.sin(th) * rad;
+            dirZ = z;
+            spdMul = 0.42 + hsh(sh + 2) * 0.16;
+            col0 = c1; col1 = c0;
+          } else {
+            const z = 1 - (2 * k + 1) / count;
+            const rad = Math.sqrt(Math.max(0, 1 - z * z));
+            const th = k * goldenAngle + (hsh(sh) - 0.5) * 0.35;
+            dirX = Math.cos(th) * rad;
+            dirY = Math.sin(th) * rad;
+            dirZ = z;
+            spdMul = (kind === 2 ? 0.72 : 0.84) + hsh(sh + 2) * 0.26;
+          }
+
+          const depthScale = 1 + 0.16 * dirZ;
+          const vx = dirX * baseV * spdMul * depthScale;
+          const vy = dirY * baseV * spdMul * depthScale;
+          const [sx, sy] = sparkAt(vx, vy, bAge);
+          if (sx < -80 || sx > W + 80 || sy > HOR + 25) continue;
+
+          const tauPrev = Math.max(0, bAge - dtTrail);
+          const [sx0, sy0] = sparkAt(vx, vy, tauPrev);
+          const fade = Math.pow(1 - bu, kind === 2 ? 1.15 : 1.45) * sstep(0, 0.04, bu);
+          const twinkle = (kind === 4 || bu > 0.55)
+            ? (0.35 + 0.65 * Math.pow(0.5 + 0.5 * Math.sin(t * (14 + hsh(sh + 5) * 14) + sh), 1.6))
+            : 1;
+          const horizonFade = sstep(HOR + 20, HOR - 50, sy);
+          const al = fade * twinkle * horizonFade * vis;
+          if (al < 0.015) continue;
+
+          const colMix = sstep(0.18, 0.82, bu);
+          const col: RGB3 = [
+            mix(col0[0], col1[0], colMix),
+            mix(col0[1], col1[1], colMix),
+            mix(col0[2], col1[2], colMix),
+          ];
+
+          const dx = sx - sx0, dy = sy - sy0;
+          const tLen = Math.hypot(dx, dy);
+          if (tLen > 1.5) {
+            streaks.push({
+              x: (sx + sx0) * 0.5,
+              y: (sy + sy0) * 0.5,
+              ang: Math.atan2(dy, dx),
+              w: Math.max(5, tLen * 1.18),
+              h: (kind === 2 ? 4.2 : 3.2) * depthScale,
+              c: col,
+              a: al * (kind === 2 ? 0.85 : 0.72),
+            });
+          }
+
+          const headSz = (kind === 2 ? 5.2 : 6.4) * depthScale * (1 - 0.3 * bu);
+          starsQ.push({x: sx, y: sy, sz: headSz, c: [mix(1.0, col[0], 0.35), mix(1.0, col[1], 0.35), mix(1.0, col[2], 0.35)], a: al});
+          if (kind === 4 && bu > 0.15) {
+            glints.push({x: sx, y: sy, sz: headSz * 3.1, c: col, a: al * 0.75});
+          } else if (k % 3 === 0) {
+            motes.push({x: sx, y: sy, w: headSz * 3.2, h: headSz * 3.2, c: col, a: al * 0.24});
+          }
+        }
+      }
+    }
+
+    if (!motes.length && !streaks.length && !starsQ.length && !glints.length) return;
+    B.em = 1;
+    if (motes.length) {
+      const f = B.n;
+      for (const q of motes) B.pushRot(q.x, q.y, 0, q.w, q.h, 0, 0, 1, 1, q.c[0], q.c[1], q.c[2], q.a);
+      spriteCmd(cmds, moteTex, f, true);
+    }
+    if (streaks.length) {
+      const f = B.n;
+      for (const q of streaks) B.pushRot(q.x, q.y, q.ang, q.w, q.h, 0, 0, 1, 1, q.c[0], q.c[1], q.c[2], q.a);
+      spriteCmd(cmds, streakTex, f, true);
+    }
+    if (starsQ.length) {
+      const f = B.n;
+      for (const q of starsQ) B.pushRot(q.x, q.y, 0, q.sz, q.sz, 0, 0, 1, 1, q.c[0], q.c[1], q.c[2], q.a);
+      spriteCmd(cmds, starPointTex, f, true);
+    }
+    if (glints.length) {
+      const f = B.n;
+      for (const q of glints) B.pushRot(q.x, q.y, 0, q.sz, q.sz, 0, 0, 1, 1, q.c[0], q.c[1], q.c[2], q.a);
+      spriteCmd(cmds, starGlintTex, f, true);
+    }
+    B.em = 0;
+  }
+
   function emitRain(cmds: Cmd[], wx: WeatherState, tod: TOD, t: number, p: number, depth: 0 | 1 | 2, ang: number) {
     if (wx.rain < 0.01) return;
     B.em = 1;
@@ -2977,6 +3566,7 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
       B.em = 0;
     }
     emitLightning(cmds, wx);
+    emitFireworks(cmds, tod, ov, wx, t, p);
     emitSantaSleigh(cmds, tod, ov, t, p);
     emitBats(cmds, tod, t, p, true);
     emitBirds(cmds, tod, wx, t, p);
@@ -3038,6 +3628,7 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
     emitFlowers(cmds, FL.mid, t, p, wx);
     emitShadowLayer(cmds, Scene.L2.trees, t, p, 0.58 * shadowK, wx.windScale, wx.windBoost);
     for (const T of Scene.L2.trees) emitTree(cmds, T, t, p, wx.windBoost, wx.windScale, tod);
+    emitPumpkins(cmds, tod, t, p, 'L2');
     cmds.push({type: 'grass', layer: G.midFront});
     emitFlowers(cmds, FL.midFront, t, p, wx);
     emitFireflies(cmds, tod, t, p, false);

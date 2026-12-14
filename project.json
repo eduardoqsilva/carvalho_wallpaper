@@ -1,6 +1,6 @@
 {
   "contentrating": "Everyone",
-  "description": "Colina ventosa com carvalho, pinheiros, colinas panorâmicas, ciclo dia/noite em tempo real, estações (verão/outono/inverno com neve e datas comemorativas: Halloween com abóboras e morcegos, Natal com luzes e trenó do Papai Noel), neblina, chuva, tempestade, neve e clima real via Open-Meteo.",
+  "description": "Colina ventosa com carvalho, pinheiros, colinas panorâmicas, ciclo dia/noite em tempo real, estações (verão/outono/inverno com neve e datas comemorativas: Halloween com abóboras e morcegos, Natal com luzes e trenó do Papai Noel, Réveillon com fogos de artifício e luzes festivas), neblina, chuva, tempestade, neve e clima real via Open-Meteo.",
   "file": "index.html",
   "general": {
     "supportsaudioprocessing": false,
@@ -50,12 +50,13 @@
           { "label": "Outono", "value": "autumn" },
           { "label": "Inverno (Neve)", "value": "winter" },
           { "label": "Halloween (Especial)", "value": "halloween" },
-          { "label": "Natal (Especial de Inverno)", "value": "christmas" }
+          { "label": "Natal (Especial de Inverno)", "value": "christmas" },
+          { "label": "Réveillon / Ano Novo (Especial)", "value": "newyear" }
         ]
       },
       "holidays": {
         "order": 6,
-        "text": "Ativar Datas Comemorativas (Halloween e Natal)",
+        "text": "Ativar Datas Comemorativas (Halloween, Natal e Réveillon)",
         "type": "bool",
         "value": true
       },
