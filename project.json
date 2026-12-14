@@ -1,0 +1,315 @@
+{
+  "contentrating": "Everyone",
+  "description": "Colina ventosa com carvalho, pinheiros, colinas panorâmicas, ciclo dia/noite em tempo real, estações (verão/outono/inverno com neve e datas comemorativas: Halloween com abóboras e morcegos, Natal com luzes e trenó do Papai Noel), neblina, chuva, tempestade, neve e clima real via Open-Meteo.",
+  "file": "index.html",
+  "general": {
+    "supportsaudioprocessing": false,
+    "properties": {
+      "weathersource": {
+        "order": 1,
+        "text": "Clima",
+        "type": "combo",
+        "value": "api",
+        "options": [
+          { "label": "Tempo Real (Open-Meteo, cache 30 min)", "value": "api" },
+          { "label": "Automático (ciclo simulado)", "value": "auto" },
+          { "label": "Céu Limpo", "value": "clear" },
+          { "label": "Neblina", "value": "fog" },
+          { "label": "Chuva", "value": "rain" },
+          { "label": "Tempestade com Raios", "value": "storm" },
+          { "label": "Neve", "value": "snow" }
+        ]
+      },
+      "city": {
+        "order": 2,
+        "text": "Cidade (vazio = usar Latitude/Longitude)",
+        "type": "textinput",
+        "value": "Sao Paulo",
+        "condition": "weathersource.value == \"api\""
+      },
+      "latitude": {
+        "order": 3,
+        "text": "Latitude",
+        "type": "textinput",
+        "value": "-23.55"
+      },
+      "longitude": {
+        "order": 4,
+        "text": "Longitude",
+        "type": "textinput",
+        "value": "-46.63"
+      },
+      "season": {
+        "order": 5,
+        "text": "Estação do Ano",
+        "type": "combo",
+        "value": "auto",
+        "options": [
+          { "label": "Automática (data, hemisfério e datas comemorativas)", "value": "auto" },
+          { "label": "Verão", "value": "summer" },
+          { "label": "Outono", "value": "autumn" },
+          { "label": "Inverno (Neve)", "value": "winter" },
+          { "label": "Halloween (Especial)", "value": "halloween" },
+          { "label": "Natal (Especial de Inverno)", "value": "christmas" }
+        ]
+      },
+      "holidays": {
+        "order": 6,
+        "text": "Ativar Datas Comemorativas (Halloween e Natal)",
+        "type": "bool",
+        "value": true
+      },
+      "treedensity": {
+        "order": 7,
+        "text": "Quantidade de Árvores (%)",
+        "type": "slider",
+        "min": 25,
+        "max": 200,
+        "step": 5,
+        "value": 100
+      },
+      "shrubdensity": {
+        "order": 8,
+        "text": "Quantidade de Arbustos (%)",
+        "type": "slider",
+        "min": 0,
+        "max": 250,
+        "step": 5,
+        "value": 100
+      },
+      "flowercolors": {
+        "order": 9,
+        "text": "Cores das Flores",
+        "type": "combo",
+        "value": "auto",
+        "options": [
+          { "label": "Automática (padrão da estação)", "value": "auto" },
+          { "label": "Personalizada (1 cor)", "value": "custom1" },
+          { "label": "Personalizada (2 cores)", "value": "custom2" },
+          { "label": "Personalizada (3 cores)", "value": "custom3" },
+          { "label": "Cerejeira (Rosa e Branco)", "value": "sakura" },
+          { "label": "Lavanda (Roxo e Lilás)", "value": "lavender" },
+          { "label": "Miosótis (Azul e Branco)", "value": "blue" },
+          { "label": "Papoula (Vermelho e Laranja)", "value": "red" },
+          { "label": "Girassol (Amarelo e Dourado)", "value": "yellow" },
+          { "label": "Margaridas (Branco e Creme)", "value": "white" },
+          { "label": "Campo Colorido (Multicolor)", "value": "wildflower" }
+        ]
+      },
+      "flowercolor1": {
+        "order": 10,
+        "text": "Cor das Flores 1",
+        "type": "color",
+        "value": "0.957 0.784 0.290",
+        "condition": "flowercolors.value == \"custom1\" || flowercolors.value == \"custom2\" || flowercolors.value == \"custom3\""
+      },
+      "flowercolor2": {
+        "order": 11,
+        "text": "Cor das Flores 2",
+        "type": "color",
+        "value": "0.965 0.953 0.918",
+        "condition": "flowercolors.value == \"custom2\" || flowercolors.value == \"custom3\""
+      },
+      "flowercolor3": {
+        "order": 12,
+        "text": "Cor das Flores 3",
+        "type": "color",
+        "value": "0.945 0.541 0.690",
+        "condition": "flowercolors.value == \"custom3\""
+      },
+      "realtime": {
+        "order": 13,
+        "text": "Horário em Tempo Real",
+        "type": "bool",
+        "value": true
+      },
+      "timepreset": {
+        "order": 14,
+        "text": "Período do Dia",
+        "type": "combo",
+        "value": "custom",
+        "condition": "realtime.value == false",
+        "options": [
+          { "label": "Hora Fixa (Slider)", "value": "custom" },
+          { "label": "Amanhecer", "value": "dawn" },
+          { "label": "Manhã", "value": "morning" },
+          { "label": "Meio-dia", "value": "noon" },
+          { "label": "Golden Hour (Hora Dourada)", "value": "golden" },
+          { "label": "Pôr do Sol", "value": "sunset" },
+          { "label": "Crepúsculo (Blue Hour)", "value": "dusk" },
+          { "label": "Noite", "value": "night" }
+        ]
+      },
+      "customhour": {
+        "order": 15,
+        "text": "Hora Fixa",
+        "type": "slider",
+        "min": 0,
+        "max": 24,
+        "step": 0.25,
+        "fraction": true,
+        "precision": 2,
+        "value": 12,
+        "condition": "realtime.value == false && timepreset.value == \"custom\""
+      },
+      "fogoverride": {
+        "order": 16,
+        "text": "Neblina Manual",
+        "type": "bool",
+        "value": false
+      },
+      "fogamount": {
+        "order": 17,
+        "text": "Intensidade da Neblina (%)",
+        "type": "slider",
+        "min": 0,
+        "max": 100,
+        "step": 1,
+        "value": 45,
+        "condition": "fogoverride.value == true"
+      },
+      "fireflies": {
+        "order": 18,
+        "text": "Vagalumes à Noite",
+        "type": "bool",
+        "value": true
+      },
+      "meteors": {
+        "order": 19,
+        "text": "Meteoros à Noite",
+        "type": "bool",
+        "value": true
+      },
+      "bloom": {
+        "order": 20,
+        "text": "Brilho / Bloom (%)",
+        "type": "slider",
+        "min": 0,
+        "max": 40,
+        "step": 1,
+        "value": 14
+      },
+      "cameramotion": {
+        "order": 21,
+        "text": "Movimento de Câmera",
+        "type": "bool",
+        "value": false
+      },
+      "mouseparallax": {
+        "order": 22,
+        "text": "Parallax com o Mouse",
+        "type": "bool",
+        "value": true
+      },
+      "wildlife": {
+        "order": 23,
+        "text": "Pássaros, Borboletas e Sementes",
+        "type": "bool",
+        "value": true
+      },
+      "showclock": {
+        "order": 24,
+        "text": "Mostrar Relógio e Clima",
+        "type": "bool",
+        "value": true
+      },
+      "clockpos": {
+        "order": 25,
+        "text": "Posição do Relógio",
+        "type": "combo",
+        "value": "top-right",
+        "condition": "showclock.value == true",
+        "options": [
+          { "label": "Superior Direito", "value": "top-right" },
+          { "label": "Superior Central", "value": "top-center" },
+          { "label": "Superior Esquerdo", "value": "top-left" },
+          { "label": "Centro Esquerdo", "value": "center-left" },
+          { "label": "Centro", "value": "center" },
+          { "label": "Centro Direito", "value": "center-right" },
+          { "label": "Inferior Esquerdo", "value": "bottom-left" },
+          { "label": "Inferior Central", "value": "bottom-center" },
+          { "label": "Inferior Direito", "value": "bottom-right" }
+        ]
+      },
+      "clockscale": {
+        "order": 26,
+        "text": "Tamanho do Relógio (%)",
+        "type": "slider",
+        "min": 60,
+        "max": 160,
+        "step": 5,
+        "value": 100,
+        "condition": "showclock.value == true"
+      },
+      "clockoffsetx": {
+        "order": 27,
+        "text": "Deslocamento Horizontal (%)",
+        "type": "slider",
+        "min": -20,
+        "max": 20,
+        "step": 1,
+        "value": 0,
+        "condition": "showclock.value == true"
+      },
+      "clockoffsety": {
+        "order": 28,
+        "text": "Deslocamento Vertical (%)",
+        "type": "slider",
+        "min": -20,
+        "max": 20,
+        "step": 1,
+        "value": 0,
+        "condition": "showclock.value == true"
+      },
+      "clock24h": {
+        "order": 29,
+        "text": "Relógio 24 Horas",
+        "type": "bool",
+        "value": true,
+        "condition": "showclock.value == true"
+      },
+      "clocklang": {
+        "order": 30,
+        "text": "Idioma do Relógio",
+        "type": "combo",
+        "value": "pt-BR",
+        "condition": "showclock.value == true",
+        "options": [
+          { "label": "Português (Brasil)", "value": "pt-BR" },
+          { "label": "Automático (Sistema)", "value": "auto" },
+          { "label": "English", "value": "en" },
+          { "label": "Español", "value": "es" },
+          { "label": "Français", "value": "fr" },
+          { "label": "Deutsch", "value": "de" },
+          { "label": "Italiano", "value": "it" },
+          { "label": "日本語", "value": "ja" },
+          { "label": "한국어", "value": "ko" },
+          { "label": "简体中文", "value": "zh-CN" },
+          { "label": "繁體中文", "value": "zh-TW" },
+          { "label": "Русский", "value": "ru" }
+        ]
+      },
+      "tempunit": {
+        "order": 31,
+        "text": "Temperatura",
+        "type": "combo",
+        "value": "c",
+        "condition": "showclock.value == true",
+        "options": [
+          { "label": "Celsius (°C)", "value": "c" },
+          { "label": "Fahrenheit (°F)", "value": "f" }
+        ]
+      },
+      "showhud": {
+        "order": 32,
+        "text": "Mostrar HUD de Diagnóstico",
+        "type": "bool",
+        "value": false
+      }
+    }
+  },
+  "tags": ["Anime", "Landscape", "Nature"],
+  "title": "Colina Ventosa — Carvalho",
+  "type": "web",
+  "visibility": "public"
+}

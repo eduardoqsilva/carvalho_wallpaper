@@ -1,0 +1,14 @@
+{
+  "name": "colina-ventosa",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Colina ventosa com um velho carvalho — cena anime em WebGPU",
+  "scripts": {
+    "build": "esbuild src/main.ts --bundle --outfile=bundle.js --log-level=warning",
+    "build:single": "node scripts/build-single.mjs",
+    "watch": "esbuild src/main.ts --bundle --outfile=bundle.js --watch --log-level=warning"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}
