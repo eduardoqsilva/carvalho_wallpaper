@@ -50,6 +50,7 @@ let elapsed = fixedT ?? 0;
 let lastNow = 0;
 let lastRender = 0;
 let frames = 0, fpsT = 0;
+let lastFps = 60;
 let fpsLimit = 0;
 let paused = false;
 
@@ -192,6 +193,8 @@ function scheduleDensityRebuild() {
     }
 
     let locChanged = false;
+    let seasonNeedsRebuild = false;
+    let forceDensityRebuild = false;
     if (props.city !== undefined) {
       apiCity = String(props.city.value ?? '').trim();
       locChanged = true;
@@ -207,6 +210,8 @@ function scheduleDensityRebuild() {
     if (locChanged) {
       setLocationConfig(apiLat, apiLon);
       syncWeatherApi();
+      const next = getActiveSeason();
+      if (ready && next !== currentSeason) seasonNeedsRebuild = true;
     }
 
     if (props.season) {
@@ -214,16 +219,14 @@ function scheduleDensityRebuild() {
       const pref = (raw === 'summer' || raw === 'autumn' || raw === 'winter' || raw === 'christmas' || raw === 'halloween' || raw === 'newyear') ? raw : 'auto';
       setSeasonPref(pref);
       const next = getActiveSeason();
-      if (ready && next !== currentSeason) void rebuildSeason(next);
-      else currentSeason = next;
+      if (ready && next !== currentSeason) seasonNeedsRebuild = true;
     }
 
     if (props.holidays !== undefined || props.autochristmas !== undefined) {
       const raw = props.holidays !== undefined ? props.holidays.value : props.autochristmas.value;
       setHolidaysEnabled(Boolean(raw));
       const next = getActiveSeason();
-      if (ready && next !== currentSeason) void rebuildSeason(next);
-      else currentSeason = next;
+      if (ready && next !== currentSeason) seasonNeedsRebuild = true;
     }
 
     let densityChanged = false;
@@ -241,7 +244,13 @@ function scheduleDensityRebuild() {
         if (Math.abs(nextShrub - shrubDensity) > 0.001) { shrubDensity = nextShrub; densityChanged = true; }
       }
     }
-    if (densityChanged && ready && !props.season) scheduleDensityRebuild();
+    if (densityChanged) forceDensityRebuild = true;
+    if (seasonNeedsRebuild && ready) {
+      if (densityTimer) { clearTimeout(densityTimer); densityTimer = null; }
+      void rebuildSeason(getActiveSeason(), forceDensityRebuild);
+    } else if (densityChanged && ready) {
+      scheduleDensityRebuild();
+    }
 
     let flowerChanged = false;
     if (props.flowercolors !== undefined) {
@@ -267,7 +276,9 @@ function scheduleDensityRebuild() {
     if (props.realtime !== undefined || props.timepreset !== undefined || props.customhour !== undefined) {
       const rt = props.realtime !== undefined ? Boolean(props.realtime.value) : undefined;
       const preset = props.timepreset !== undefined ? parseTimePreset(String(props.timepreset.value)) : undefined;
-      const hr = props.customhour !== undefined ? Number(props.customhour.value) : undefined;
+      const hr = props.customhour !== undefined
+        ? Number(props.customhour.value)
+        : (rt === false && getClockConfig().hour === null ? 12 : undefined);
       setClockConfig({realTime: rt, preset, hour: hr});
     }
 
@@ -304,7 +315,10 @@ function scheduleDensityRebuild() {
 
     if (props.showhud !== undefined) {
       showHud = Boolean(props.showhud.value);
-      if (hud) hud.style.display = showHud ? 'block' : 'none';
+      if (hud) {
+        hud.style.display = showHud ? 'block' : 'none';
+        if (showHud) updateHud(lastFps, elapsed);
+      }
     }
 
     if (
@@ -325,7 +339,7 @@ function scheduleDensityRebuild() {
     }
 
     updateClock(elapsed);
-    if (fixedT !== null && gpu) { gpu.render(elapsed); updateHud(60, elapsed); }
+    if ((fixedT !== null || paused) && gpu) { gpu.render(elapsed); updateHud(lastFps, elapsed); }
   },
 
   applyGeneralProperties(props: Record<string, any>) {
@@ -343,13 +357,15 @@ function scheduleDensityRebuild() {
 };
 
 window.addEventListener('keydown', (e) => {
+  const tgt = e.target as HTMLElement | null;
+  if (tgt && (tgt.tagName === 'INPUT' || tgt.tagName === 'TEXTAREA' || tgt.tagName === 'SELECT' || tgt.isContentEditable)) return;
   const k = e.key.toLowerCase();
   if (k === 'g') {
     const cfg = getClockConfig();
     const on = !cfg.realTime && cfg.preset === 'golden';
     setClockConfig(on ? {realTime: true, preset: 'custom'} : {realTime: false, preset: 'golden'});
     updateClock(elapsed);
-    if (fixedT !== null && gpu) { gpu.render(elapsed); updateHud(60, elapsed); }
+    if ((fixedT !== null || paused) && gpu) { gpu.render(elapsed); updateHud(lastFps, elapsed); }
     return;
   }
   const wxMap: Record<string, WeatherMode> = {c: 'clear', f: 'fog', r: 'rain', t: 'storm', n: 'snow', a: 'auto', o: 'api'};
@@ -369,8 +385,11 @@ async function start() {
   try {
     const t0 = performance.now();
     const corePromise = initGpuCore(canvas);
-    currentSeason = getActiveSeason();
-    const scene = await paintOneOak(currentSeason, setLoaderText, {trees: treeDensity, shrubs: shrubDensity, deferLook: true});
+    const startSeason = getActiveSeason();
+    const startTrees = treeDensity;
+    const startShrubs = shrubDensity;
+    currentSeason = startSeason;
+    const scene = await paintOneOak(startSeason, setLoaderText, {trees: startTrees, shrubs: startShrubs, deferLook: true});
     const t1 = performance.now();
     setLoaderText('enviando para GPU…');
     gpuCore = await corePromise;
@@ -380,6 +399,28 @@ async function start() {
     gpu.setWildlife(wildlifeEnabled);
     const t2 = performance.now();
     (window as any).__render = (t: number) => gpu?.render(t);
+    (window as any).__getSceneInfo = () => {
+      const td = timeOfDay(), wx = weatherAt(elapsed, td, currentSeason);
+      const live = getWeatherMode() === 'api' ? getLiveWeatherSnapshot() : null;
+      const fogPct = Math.round((hasFogOverride() ? td.fog : Math.min(1, Math.max(td.fog, wx.fogBoost) + wx.fogBoost * 0.18)) * 100);
+      return {
+        ready,
+        paused,
+        fps: lastFps,
+        fpsLimit,
+        season: currentSeason,
+        seasonLabel: SEASON_LABEL[currentSeason],
+        weatherMode: getWeatherMode(),
+        weatherKind: wx.kind,
+        weatherLabel: WEATHER_LABEL[wx.kind],
+        hour: td.hour,
+        solarEl: td.el,
+        golden: td.golden,
+        windPct: Math.round(wx.windScale * 100),
+        fogPct,
+        liveWeather: live ? {tempC: live.tempC, windKmh: live.windKmh, city: live.city, fromCache: live.fromCache} : null,
+      };
+    };
     (window as any).__ready = true;
     ready = true;
     syncWeatherApi();
@@ -388,8 +429,16 @@ async function start() {
     const t3 = performance.now();
     if (showHud) console.log(`[timing] bake ${(t1 - t0) | 0}ms, gpu ${(t2 - t1) | 0}ms, firstFrame ${(t3 - t2) | 0}ms, total ${(t3 - t0) | 0}ms`);
     updateClock(elapsed);
-    if (showHud && hud) { hud.style.display = 'block'; updateHud(60, elapsed); }
+    if (showHud && hud) { hud.style.display = 'block'; updateHud(lastFps, elapsed); }
     requestAnimationFrame(() => loader?.classList.add('hide'));
+    const wantedSeason = getActiveSeason();
+    if (
+      wantedSeason !== startSeason ||
+      Math.abs(treeDensity - startTrees) > 0.001 ||
+      Math.abs(shrubDensity - startShrubs) > 0.001
+    ) {
+      void rebuildSeason(wantedSeason, true);
+    }
     if (fixedT === null) {
       let lastSeasonCheck = 0, lastClockT = 0;
       const loop = (now: number) => {
@@ -409,9 +458,12 @@ async function start() {
           lastClockT = now;
           updateClock(elapsed);
         }
-        if (showHud && hud) {
-          frames++;
-          if (now - fpsT > 500) { updateHud(Math.round(frames * 1000 / (now - fpsT)), elapsed); frames = 0; fpsT = now; }
+        frames++;
+        if (now - fpsT > 500) {
+          lastFps = Math.round(frames * 1000 / (now - fpsT));
+          frames = 0;
+          fpsT = now;
+          if (showHud && hud) updateHud(lastFps, elapsed);
         }
       };
       requestAnimationFrame(loop);

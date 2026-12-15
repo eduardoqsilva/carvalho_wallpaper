@@ -87,13 +87,22 @@ npm run build
 Outros scripts disponíveis em `package.json`:
 
 - `npm run watch`: recompila `bundle.js` automaticamente ao salvar alterações em `src/`.
+- `npm run preview`: inicia um servidor HTTP local em `http://127.0.0.1:4173/preview.html` com painel lateral contendo todos os controles do Wallpaper Engine (`project.json`, limite de FPS e pausa). Use `npm run preview -- --open` para abrir automaticamente no navegador.
 - `npm run build:single`: gera um arquivo único minificado em `dist/index.html` (via `scripts/build-single.mjs`).
+- `npm run build:preview`: gera um arquivo único de testes em `dist/preview.html` com todos os controles na lateral embutidos (funciona até mesmo offline ou via `file://`).
 
-Para visualizar no navegador, sirva a pasta raiz via servidor HTTP local (evite abrir via `file://` devido às restrições de módulo/armazenamento):
+Para visualizar no navegador, você pode usar `npm run preview` (recomendado) ou servir a pasta raiz via servidor HTTP local e acessar `/preview.html` (painel completo na lateral) ou `/index.html` (wallpaper puro):
 
 ```bash
-npx serve .
+npm run preview
+# ou: npx serve .
 ```
+
+### Como funciona o `preview.html` (sem duplicar código)
+
+- **Via servidor HTTP (`npm run preview` / `npx serve .`):** o `preview.html` renderiza o próprio `index.html` dentro de um `<iframe>`, lê `project.json` dinamicamente e exibe todos os controles na barra lateral (incluindo limite de FPS, pausa e filtro/recolhimento com `Alt+H`). Todas as alterações são enviadas para dentro do `<iframe>` via `wallpaperPropertyListener`, idêntico ao Wallpaper Engine.
+- **Atualizações automáticas:** modificações em `src/` (compiladas para `bundle.js` via `npm run build` ou `npm run watch`) e em `project.json` refletem automaticamente no `preview.html` ao recarregar o navegador, mantendo `index.html` limpo para produção.
+- **Via `file://` ou `dist/preview.html`:** quando aberto diretamente pelo disco (`file://`) ou como arquivo único (`npm run build:preview`), o `preview.html` alterna automaticamente para montagem direta na página com `bundle.js` e o fallback embutido de `project.json`, contornando restrições de `fetch`/`<iframe>` do protocolo `file://`.
 
 ### Atalhos de teclado (teste no navegador)
 
@@ -118,6 +127,7 @@ Você também pode testar combinações diretamente pela query string da URL no 
 ## Estrutura do projeto
 
 - `index.html` — Página principal carregada pelo Wallpaper Engine.
+- `preview.html` — Página especial para testes locais no navegador com barra lateral interativa de todos os controles do Wallpaper Engine.
 - `project.json` — Metadados e painel de propriedades do Wallpaper Engine.
 - `bundle.js` — Bundle JavaScript gerado a partir de `src/main.ts`.
 - `src/main.ts` — Inicialização, loop de animação e listener `wallpaperPropertyListener`.
@@ -125,6 +135,8 @@ Você também pode testar combinações diretamente pela query string da URL no 
 - `src/anime/` — Geração procedural de árvores, nuvens, colinas, vento, clima, céu solar e integração Open-Meteo.
 - `src/ui/clock.ts` — Widget de relógio, data e temperatura.
 - `scripts/build-single.mjs` — Script para gerar `dist/index.html` autocontido.
+- `scripts/build-preview.mjs` — Script para gerar `dist/preview.html` autocontido com os controles na lateral.
+- `scripts/preview-server.mjs` — Servidor HTTP local para testar `preview.html` e `index.html` no navegador.
 
 ---
 

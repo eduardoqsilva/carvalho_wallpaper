@@ -8961,6 +8961,7 @@ fn ripple(x: f32, y: f32, t: f32, hor: f32) -> f32 {
   var lastRender = 0;
   var frames = 0;
   var fpsT = 0;
+  var lastFps = 60;
   var fpsLimit = 0;
   var paused2 = false;
   var clamp6 = (x, a, b) => Math.max(a, Math.min(b, x));
@@ -9101,6 +9102,8 @@ fn ripple(x: f32, y: f32, t: f32, hor: f32) -> f32 {
         if (v === "api") syncWeatherApi();
       }
       let locChanged = false;
+      let seasonNeedsRebuild = false;
+      let forceDensityRebuild = false;
       if (props.city !== void 0) {
         apiCity = String(props.city.value ?? "").trim();
         locChanged = true;
@@ -9122,21 +9125,21 @@ fn ripple(x: f32, y: f32, t: f32, hor: f32) -> f32 {
       if (locChanged) {
         setLocationConfig(apiLat, apiLon);
         syncWeatherApi();
+        const next = getActiveSeason();
+        if (ready && next !== currentSeason) seasonNeedsRebuild = true;
       }
       if (props.season) {
         const raw = String(props.season.value ?? "auto");
         const pref = raw === "summer" || raw === "autumn" || raw === "winter" || raw === "christmas" || raw === "halloween" || raw === "newyear" ? raw : "auto";
         setSeasonPref(pref);
         const next = getActiveSeason();
-        if (ready && next !== currentSeason) void rebuildSeason(next);
-        else currentSeason = next;
+        if (ready && next !== currentSeason) seasonNeedsRebuild = true;
       }
       if (props.holidays !== void 0 || props.autochristmas !== void 0) {
         const raw = props.holidays !== void 0 ? props.holidays.value : props.autochristmas.value;
         setHolidaysEnabled(Boolean(raw));
         const next = getActiveSeason();
-        if (ready && next !== currentSeason) void rebuildSeason(next);
-        else currentSeason = next;
+        if (ready && next !== currentSeason) seasonNeedsRebuild = true;
       }
       let densityChanged = false;
       if (props.treedensity !== void 0) {
@@ -9159,7 +9162,16 @@ fn ripple(x: f32, y: f32, t: f32, hor: f32) -> f32 {
           }
         }
       }
-      if (densityChanged && ready && !props.season) scheduleDensityRebuild();
+      if (densityChanged) forceDensityRebuild = true;
+      if (seasonNeedsRebuild && ready) {
+        if (densityTimer) {
+          clearTimeout(densityTimer);
+          densityTimer = null;
+        }
+        void rebuildSeason(getActiveSeason(), forceDensityRebuild);
+      } else if (densityChanged && ready) {
+        scheduleDensityRebuild();
+      }
       let flowerChanged = false;
       if (props.flowercolors !== void 0) {
         flowerConfig.mode = parseFlowerMode(props.flowercolors.value);
@@ -9183,7 +9195,7 @@ fn ripple(x: f32, y: f32, t: f32, hor: f32) -> f32 {
       if (props.realtime !== void 0 || props.timepreset !== void 0 || props.customhour !== void 0) {
         const rt = props.realtime !== void 0 ? Boolean(props.realtime.value) : void 0;
         const preset = props.timepreset !== void 0 ? parseTimePreset(String(props.timepreset.value)) : void 0;
-        const hr = props.customhour !== void 0 ? Number(props.customhour.value) : void 0;
+        const hr = props.customhour !== void 0 ? Number(props.customhour.value) : rt === false && getClockConfig().hour === null ? 12 : void 0;
         setClockConfig({ realTime: rt, preset, hour: hr });
       }
       if (props.fogoverride !== void 0) fogOverrideEnabled = Boolean(props.fogoverride.value);
@@ -9213,7 +9225,10 @@ fn ripple(x: f32, y: f32, t: f32, hor: f32) -> f32 {
       }
       if (props.showhud !== void 0) {
         showHud = Boolean(props.showhud.value);
-        if (hud) hud.style.display = showHud ? "block" : "none";
+        if (hud) {
+          hud.style.display = showHud ? "block" : "none";
+          if (showHud) updateHud(lastFps, elapsed);
+        }
       }
       if (props.showclock !== void 0 || props.clockpos !== void 0 || props.clockscale !== void 0 || props.clockoffsetx !== void 0 || props.clockoffsety !== void 0 || props.clock24h !== void 0 || props.clocklang !== void 0 || props.tempunit !== void 0) {
         clockWidget.applyConfig({
@@ -9228,9 +9243,9 @@ fn ripple(x: f32, y: f32, t: f32, hor: f32) -> f32 {
         });
       }
       updateClock(elapsed);
-      if (fixedT !== null && gpu) {
+      if ((fixedT !== null || paused2) && gpu) {
         gpu.render(elapsed);
-        updateHud(60, elapsed);
+        updateHud(lastFps, elapsed);
       }
     },
     applyGeneralProperties(props) {
@@ -9246,15 +9261,17 @@ fn ripple(x: f32, y: f32, t: f32, hor: f32) -> f32 {
     }
   };
   window.addEventListener("keydown", (e) => {
+    const tgt = e.target;
+    if (tgt && (tgt.tagName === "INPUT" || tgt.tagName === "TEXTAREA" || tgt.tagName === "SELECT" || tgt.isContentEditable)) return;
     const k = e.key.toLowerCase();
     if (k === "g") {
       const cfg = getClockConfig();
       const on = !cfg.realTime && cfg.preset === "golden";
       setClockConfig(on ? { realTime: true, preset: "custom" } : { realTime: false, preset: "golden" });
       updateClock(elapsed);
-      if (fixedT !== null && gpu) {
+      if ((fixedT !== null || paused2) && gpu) {
         gpu.render(elapsed);
-        updateHud(60, elapsed);
+        updateHud(lastFps, elapsed);
       }
       return;
     }
@@ -9274,8 +9291,11 @@ fn ripple(x: f32, y: f32, t: f32, hor: f32) -> f32 {
     try {
       const t0 = performance.now();
       const corePromise = initGpuCore(canvas);
-      currentSeason = getActiveSeason();
-      const scene = await paintOneOak(currentSeason, setLoaderText, { trees: treeDensity, shrubs: shrubDensity, deferLook: true });
+      const startSeason = getActiveSeason();
+      const startTrees = treeDensity;
+      const startShrubs = shrubDensity;
+      currentSeason = startSeason;
+      const scene = await paintOneOak(startSeason, setLoaderText, { trees: startTrees, shrubs: startShrubs, deferLook: true });
       const t1 = performance.now();
       setLoaderText("enviando para GPU\u2026");
       gpuCore = await corePromise;
@@ -9285,6 +9305,28 @@ fn ripple(x: f32, y: f32, t: f32, hor: f32) -> f32 {
       gpu.setWildlife(wildlifeEnabled);
       const t2 = performance.now();
       window.__render = (t) => gpu?.render(t);
+      window.__getSceneInfo = () => {
+        const td = timeOfDay(), wx = weatherAt(elapsed, td, currentSeason);
+        const live = getWeatherMode() === "api" ? getLiveWeatherSnapshot() : null;
+        const fogPct = Math.round((hasFogOverride() ? td.fog : Math.min(1, Math.max(td.fog, wx.fogBoost) + wx.fogBoost * 0.18)) * 100);
+        return {
+          ready,
+          paused: paused2,
+          fps: lastFps,
+          fpsLimit,
+          season: currentSeason,
+          seasonLabel: SEASON_LABEL[currentSeason],
+          weatherMode: getWeatherMode(),
+          weatherKind: wx.kind,
+          weatherLabel: WEATHER_LABEL[wx.kind],
+          hour: td.hour,
+          solarEl: td.el,
+          golden: td.golden,
+          windPct: Math.round(wx.windScale * 100),
+          fogPct,
+          liveWeather: live ? { tempC: live.tempC, windKmh: live.windKmh, city: live.city, fromCache: live.fromCache } : null
+        };
+      };
       window.__ready = true;
       ready = true;
       syncWeatherApi();
@@ -9295,9 +9337,13 @@ fn ripple(x: f32, y: f32, t: f32, hor: f32) -> f32 {
       updateClock(elapsed);
       if (showHud && hud) {
         hud.style.display = "block";
-        updateHud(60, elapsed);
+        updateHud(lastFps, elapsed);
       }
       requestAnimationFrame(() => loader?.classList.add("hide"));
+      const wantedSeason = getActiveSeason();
+      if (wantedSeason !== startSeason || Math.abs(treeDensity - startTrees) > 1e-3 || Math.abs(shrubDensity - startShrubs) > 1e-3) {
+        void rebuildSeason(wantedSeason, true);
+      }
       if (fixedT === null) {
         let lastSeasonCheck = 0, lastClockT = 0;
         const loop = (now) => {
@@ -9320,13 +9366,12 @@ fn ripple(x: f32, y: f32, t: f32, hor: f32) -> f32 {
             lastClockT = now;
             updateClock(elapsed);
           }
-          if (showHud && hud) {
-            frames++;
-            if (now - fpsT > 500) {
-              updateHud(Math.round(frames * 1e3 / (now - fpsT)), elapsed);
-              frames = 0;
-              fpsT = now;
-            }
+          frames++;
+          if (now - fpsT > 500) {
+            lastFps = Math.round(frames * 1e3 / (now - fpsT));
+            frames = 0;
+            fpsT = now;
+            if (showHud && hud) updateHud(lastFps, elapsed);
           }
         };
         requestAnimationFrame(loop);

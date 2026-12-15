@@ -6,6 +6,8 @@
   "scripts": {
     "build": "esbuild src/main.ts --bundle --outfile=bundle.js --log-level=warning",
     "build:single": "node scripts/build-single.mjs",
+    "build:preview": "node scripts/build-preview.mjs",
+    "preview": "node scripts/preview-server.mjs",
     "watch": "esbuild src/main.ts --bundle --outfile=bundle.js --watch --log-level=warning"
   },
   "devDependencies": {
