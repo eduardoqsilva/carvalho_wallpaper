@@ -80,6 +80,9 @@ export function setLiveWeather(w: LiveWeather | null) { liveWeather = w; }
 
 function pickAutoKind(slot: number, season: Season): WeatherKind {
   const u = hsh(slot * 3.17 + 9.4);
+  if (season === 'christmas') {
+    return 'snow';
+  }
   if (isHolidaySeason(season)) {
     return u < 0.68 ? 'clear' : 'fog';
   }
@@ -103,6 +106,19 @@ function pickAutoKind(slot: number, season: Season): WeatherKind {
   return 'storm';
 }
 
+const autoProf: Profile = {overcast: 0, rain: 0, storm: 0, snow: 0, fogBoost: 0, windBoost: 0, windScale: 1};
+const autoOut: {prof: Profile; kind: WeatherKind} = {prof: autoProf, kind: 'clear'};
+const liveProf: Profile = {overcast: 0, rain: 0, storm: 0, snow: 0, fogBoost: 0, windBoost: 0, windScale: 1};
+const liveOut: {prof: Profile; kind: WeatherKind} = {prof: liveProf, kind: 'clear'};
+const holidayProf: Profile = {overcast: 0, rain: 0, storm: 0, snow: 0, fogBoost: 0, windBoost: 0, windScale: 1};
+const holidayOut: {prof: Profile; kind: WeatherKind} = {prof: holidayProf, kind: 'clear'};
+const staticOut: {prof: Profile; kind: WeatherKind} = {prof: PROFILES.clear, kind: 'clear'};
+const wxOut: WeatherState = {
+  kind: 'clear',
+  overcast: 0, rain: 0, storm: 0, snow: 0, fogBoost: 0, windBoost: 0, windScale: 1,
+  flash: 0, cloudFlash: 0, boltA: 0, boltX: 0, boltSeed: 0,
+};
+
 function autoProfile(secs: number, season: Season): {prof: Profile; kind: WeatherKind} {
   const CELL = 1200; // 20-minute real-time weather phases
   const s0 = Math.floor(secs / CELL);
@@ -111,55 +127,54 @@ function autoProfile(secs: number, season: Season): {prof: Profile; kind: Weathe
   const k1 = pickAutoKind(s0 + 1, season);
   const blend = sstep(0.82, 1.0, f);
   const p0 = PROFILES[k0], p1 = PROFILES[k1];
-  return {
-    kind: blend > 0.5 ? k1 : k0,
-    prof: {
-      overcast: mix(p0.overcast, p1.overcast, blend),
-      rain: mix(p0.rain, p1.rain, blend),
-      storm: mix(p0.storm, p1.storm, blend),
-      snow: mix(p0.snow, p1.snow, blend),
-      fogBoost: mix(p0.fogBoost, p1.fogBoost, blend),
-      windBoost: mix(p0.windBoost, p1.windBoost, blend),
-      windScale: mix(p0.windScale, p1.windScale, blend),
-    },
-  };
+  autoOut.kind = blend > 0.5 ? k1 : k0;
+  autoProf.overcast = mix(p0.overcast, p1.overcast, blend);
+  autoProf.rain = mix(p0.rain, p1.rain, blend);
+  autoProf.storm = mix(p0.storm, p1.storm, blend);
+  autoProf.snow = mix(p0.snow, p1.snow, blend);
+  autoProf.fogBoost = mix(p0.fogBoost, p1.fogBoost, blend);
+  autoProf.windBoost = mix(p0.windBoost, p1.windBoost, blend);
+  autoProf.windScale = mix(p0.windScale, p1.windScale, blend);
+  return autoOut;
 }
 
 export function weatherAt(t: number, tod: TOD, season: Season): WeatherState {
-  let targetInfo = mode === 'api'
-    ? (liveWeather
-      ? {
-          kind: liveWeather.kind,
-          prof: {
-            overcast: liveWeather.overcast,
-            rain: liveWeather.rain,
-            storm: liveWeather.storm,
-            snow: liveWeather.snow,
-            fogBoost: liveWeather.fogBoost,
-            windBoost: liveWeather.windBoost,
-            windScale: liveWeather.windScale,
-          },
-        }
-      : autoProfile(tod.secs, season))
-    : mode === 'auto'
-      ? autoProfile(tod.secs, season)
-      : {prof: PROFILES[mode], kind: mode};
+  let targetInfo: {prof: Profile; kind: WeatherKind};
+  if (mode === 'api') {
+    if (liveWeather) {
+      liveOut.kind = liveWeather.kind;
+      liveProf.overcast = liveWeather.overcast;
+      liveProf.rain = liveWeather.rain;
+      liveProf.storm = liveWeather.storm;
+      liveProf.snow = liveWeather.snow;
+      liveProf.fogBoost = liveWeather.fogBoost;
+      liveProf.windBoost = liveWeather.windBoost;
+      liveProf.windScale = liveWeather.windScale;
+      targetInfo = liveOut;
+    } else {
+      targetInfo = autoProfile(tod.secs, season);
+    }
+  } else if (mode === 'auto') {
+    targetInfo = autoProfile(tod.secs, season);
+  } else {
+    staticOut.kind = mode;
+    staticOut.prof = PROFILES[mode];
+    targetInfo = staticOut;
+  }
   const holiday = isHolidaySeason(season);
+  const isChristmas = season === 'christmas';
   if (holiday) {
     const p0 = targetInfo.prof;
     const isFog = p0.fogBoost > 0.45;
-    targetInfo = {
-      kind: isFog ? 'fog' : 'clear',
-      prof: {
-        overcast: Math.min(p0.overcast, isFog ? 0.32 : 0.12),
-        rain: 0,
-        storm: 0,
-        snow: 0,
-        fogBoost: Math.min(p0.fogBoost, 0.65),
-        windBoost: 0,
-        windScale: isFog ? Math.min(p0.windScale, 0.42) : clamp(p0.windScale, 0.35, 1.05),
-      },
-    };
+    holidayOut.kind = isChristmas ? 'snow' : (isFog ? 'fog' : 'clear');
+    holidayProf.overcast = Math.min(p0.overcast, isFog ? 0.32 : 0.12);
+    holidayProf.rain = 0;
+    holidayProf.storm = 0;
+    holidayProf.snow = isChristmas ? Math.max(p0.snow, 0.85) : 0;
+    holidayProf.fogBoost = Math.min(p0.fogBoost, 0.65);
+    holidayProf.windBoost = 0;
+    holidayProf.windScale = isFog ? Math.min(p0.windScale, 0.42) : clamp(p0.windScale, 0.35, isChristmas ? 0.85 : 1.05);
+    targetInfo = holidayOut;
   }
   const tgt = targetInfo.prof;
 
@@ -174,7 +189,7 @@ export function weatherAt(t: number, tod: TOD, season: Season): WeatherState {
     cur.overcast = mix(cur.overcast, tgt.overcast, alpha);
     cur.rain = holiday ? 0 : mix(cur.rain, tgt.rain, alpha);
     cur.storm = holiday ? 0 : mix(cur.storm, tgt.storm, alpha);
-    cur.snow = holiday ? 0 : mix(cur.snow, tgt.snow, alpha);
+    cur.snow = (holiday && !isChristmas) ? 0 : mix(cur.snow, tgt.snow, alpha);
     cur.fogBoost = mix(cur.fogBoost, tgt.fogBoost, alpha);
     cur.windBoost = holiday ? 0 : mix(cur.windBoost, tgt.windBoost, alpha);
     cur.windScale = mix(cur.windScale, tgt.windScale, alpha);
@@ -182,7 +197,7 @@ export function weatherAt(t: number, tod: TOD, season: Season): WeatherState {
 
   let kind: WeatherKind = targetInfo.kind;
   if (holiday) {
-    kind = cur.fogBoost > 0.45 ? 'fog' : 'clear';
+    kind = isChristmas ? 'snow' : (cur.fogBoost > 0.45 ? 'fog' : 'clear');
   } else if (mode === 'auto' || (mode === 'api' && !liveWeather)) {
     if (cur.storm > 0.45) kind = 'storm';
     else if (cur.snow > 0.45) kind = 'snow';
@@ -222,19 +237,18 @@ export function weatherAt(t: number, tod: TOD, season: Season): WeatherState {
     }
   }
 
-  return {
-    kind,
-    overcast: cur.overcast,
-    rain: cur.rain,
-    storm: cur.storm,
-    snow: cur.snow,
-    fogBoost: cur.fogBoost,
-    windBoost: cur.windBoost,
-    windScale: cur.windScale,
-    flash,
-    cloudFlash,
-    boltA,
-    boltX,
-    boltSeed,
-  };
+  wxOut.kind = kind;
+  wxOut.overcast = cur.overcast;
+  wxOut.rain = cur.rain;
+  wxOut.storm = cur.storm;
+  wxOut.snow = cur.snow;
+  wxOut.fogBoost = cur.fogBoost;
+  wxOut.windBoost = cur.windBoost;
+  wxOut.windScale = cur.windScale;
+  wxOut.flash = flash;
+  wxOut.cloudFlash = cloudFlash;
+  wxOut.boltA = boltA;
+  wxOut.boltX = boltX;
+  wxOut.boltSeed = boltSeed;
+  return wxOut;
 }

@@ -93,6 +93,7 @@ export type GrassOpts = {
   par: (y: number) => number; hz: number; hazeCol?: string; plain?: boolean; skip?: (x: number, y: number, r: number) => boolean;
   clumps?: number;   // tufts: blades gathered round this many centres instead of spread evenly
   season?: Season;
+  gpuOnly?: boolean;
 };
 const DARK = ['#2c6a2e', '#357634', '#2a5f33', '#3f7e35', '#4a7a36'];
 const TIP = ['#b2da74', '#cde58a', '#dcdc7a', '#a3d06a', '#e8da8a', '#c9c27a'];    // a little straw in the tips: late summer
@@ -119,11 +120,12 @@ export function makeBlades(o: GrassOpts): Blade[] {
     : (winter ? TIP_WINTER : autumn ? TIP_AUTUMN : TIP);
   const hzc01: RGB01 = [hzc[0] / 255, hzc[1] / 255, hzc[2] / 255];
   const colorCache = new Map<string, {css: string; rgb: RGB; rgb01: RGB01}>();
+  const gpuOnly = Boolean(o.gpuOnly);
   const resolveCol = (c: string) => {
     let hit = colorCache.get(c);
     if (!hit) {
       const rgb = lerpC(hx(c), hzc, o.hz);
-      hit = {css: css(rgb), rgb, rgb01: [rgb[0] / 255, rgb[1] / 255, rgb[2] / 255]};
+      hit = {css: gpuOnly ? '' : css(rgb), rgb, rgb01: [rgb[0] / 255, rgb[1] / 255, rgb[2] / 255]};
       colorCache.set(c, hit);
     }
     return hit;
@@ -157,7 +159,7 @@ export function makeBlades(o: GrassOpts): Blade[] {
     B.push({x, y, h, w: Math.max(0.7, sz * (kind === 1 ? 0.14 : 0.06) * (0.7 + r() * 0.6)), lean: (r() - 0.5) * 0.3, flex: 0.2 + r() * 0.25,
       kind, c0: c0Info.css, c1: c1Info.css, t1: c1Info.rgb, c0Rgb: c0Info.rgb01, c1Rgb: c1Info.rgb01,
       ph: r() * 6.28, par: o.par(y),
-      head: headInfo?.css, headRgb: headInfo?.rgb01, fr, hz: kind === 3 ? o.hz : undefined, hzc: kind === 3 ? hzc01 : undefined,
+      head: gpuOnly ? undefined : headInfo?.css, headRgb: headInfo?.rgb01, fr, hz: kind === 3 ? o.hz : undefined, hzc: kind === 3 ? hzc01 : undefined,
       rawHead: rawHex ? hexToRgb01(rawHex) : undefined});
   }
   return B.sort((a, b) => a.y - b.y);

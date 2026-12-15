@@ -185,7 +185,16 @@ export function createClockWidget(el: HTMLElement | null) {
   let dateEl: HTMLSpanElement | null = null;
   let icoEl: HTMLSpanElement | null = null;
   let tempEl: HTMLSpanElement | null = null;
-  let lastIconKey: IconKey | '' = '';
+  let lastIconKey: string = '';
+  let lastTimeStr = '';
+  let lastAmpmStr = '';
+  let lastAmpmShow: boolean | null = null;
+  let lastDateStr = '';
+  let lastTempStr = '';
+  let lastClassName = '';
+  let lastScale = NaN;
+  let lastOx = NaN;
+  let lastOy = NaN;
   let lastWx: ClockWeatherInput = {kind: 'clear', overcast: 0, isNight: false, tempC: null, label: 'limpo'};
 
   if (el) {
@@ -220,19 +229,24 @@ export function createClockWidget(el: HTMLElement | null) {
     const now = new Date();
     const h24 = now.getHours();
     const min = String(now.getMinutes()).padStart(2, '0');
+    let timeStr: string, ampmStr: string, ampmShow: boolean;
     if (cfg.format24h) {
-      timeMain.nodeValue = `${String(h24).padStart(2, '0')}:${min}`;
-      ampmEl.textContent = '';
-      ampmEl.style.display = 'none';
+      timeStr = `${String(h24).padStart(2, '0')}:${min}`;
+      ampmStr = '';
+      ampmShow = false;
     } else {
       const h12 = h24 % 12 || 12;
-      timeMain.nodeValue = `${h12}:${min}`;
-      ampmEl.textContent = h24 >= 12 ? 'pm' : 'am';
-      ampmEl.style.display = 'inline';
+      timeStr = `${h12}:${min}`;
+      ampmStr = h24 >= 12 ? 'pm' : 'am';
+      ampmShow = true;
     }
+    if (timeStr !== lastTimeStr) { timeMain.nodeValue = timeStr; lastTimeStr = timeStr; }
+    if (ampmStr !== lastAmpmStr) { ampmEl.textContent = ampmStr; lastAmpmStr = ampmStr; }
+    if (ampmShow !== lastAmpmShow) { ampmEl.style.display = ampmShow ? 'inline' : 'none'; lastAmpmShow = ampmShow; }
 
     const {locale, dictLang} = resolveLang(cfg.lang);
-    dateEl.textContent = formatClockDate(now, locale, dictLang);
+    const dateStr = formatClockDate(now, locale, dictLang);
+    if (dateStr !== lastDateStr) { dateEl.textContent = dateStr; lastDateStr = dateStr; }
 
     const iconKey = pickIcon(lastWx.kind, lastWx.overcast, lastWx.isNight);
     const moonBucket = iconKey === 'moon' && lastWx.moonPhase !== undefined
@@ -245,21 +259,20 @@ export function createClockWidget(el: HTMLElement | null) {
         : ICONS[iconKey];
     }
 
-    if (lastWx.tempC !== null && isFinite(lastWx.tempC)) {
-      const val = cfg.unit === 'f' ? Math.round(lastWx.tempC * 9 / 5 + 32) : Math.round(lastWx.tempC);
-      tempEl.textContent = `${val}°${cfg.unit === 'f' ? 'F' : 'C'}`;
-    } else {
-      tempEl.textContent = WEATHER_TEXT[dictLang]?.[lastWx.kind] ?? lastWx.label ?? '';
-    }
+    const tempStr = (lastWx.tempC !== null && isFinite(lastWx.tempC))
+      ? `${cfg.unit === 'f' ? Math.round(lastWx.tempC * 9 / 5 + 32) : Math.round(lastWx.tempC)}°${cfg.unit === 'f' ? 'F' : 'C'}`
+      : (WEATHER_TEXT[dictLang]?.[lastWx.kind] ?? lastWx.label ?? '');
+    if (tempStr !== lastTempStr) { tempEl.textContent = tempStr; lastTempStr = tempStr; }
   }
 
   function syncStyle() {
     if (!el) return;
     const mood = lastWx.isNight ? ' is-night' : (lastWx.golden ?? 0) > 0.35 ? ' is-golden' : '';
-    el.className = `pos-${cfg.pos}${cfg.show ? '' : ' hide'}${mood}`;
-    el.style.setProperty('--clk-scale', String(cfg.scale));
-    el.style.setProperty('--clk-ox', `${cfg.offsetX}vw`);
-    el.style.setProperty('--clk-oy', `${cfg.offsetY}vh`);
+    const cls = `pos-${cfg.pos}${cfg.show ? '' : ' hide'}${mood}`;
+    if (cls !== lastClassName) { el.className = cls; lastClassName = cls; }
+    if (cfg.scale !== lastScale) { el.style.setProperty('--clk-scale', String(cfg.scale)); lastScale = cfg.scale; }
+    if (cfg.offsetX !== lastOx) { el.style.setProperty('--clk-ox', `${cfg.offsetX}vw`); lastOx = cfg.offsetX; }
+    if (cfg.offsetY !== lastOy) { el.style.setProperty('--clk-oy', `${cfg.offsetY}vh`); lastOy = cfg.offsetY; }
   }
 
   function applyConfig(partial: Partial<ClockConfig>) {
@@ -276,7 +289,14 @@ export function createClockWidget(el: HTMLElement | null) {
   }
 
   function update(wx: ClockWeatherInput) {
-    lastWx = wx;
+    lastWx.kind = wx.kind;
+    lastWx.overcast = wx.overcast;
+    lastWx.isNight = wx.isNight;
+    lastWx.golden = wx.golden;
+    lastWx.moonPhase = wx.moonPhase;
+    lastWx.isSouth = wx.isSouth;
+    lastWx.tempC = wx.tempC;
+    lastWx.label = wx.label;
     syncStyle();
     renderText();
   }

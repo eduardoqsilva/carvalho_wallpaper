@@ -1,9 +1,10 @@
-import {W, H, HOR, LOOP, wind, windLag, noise1, windInt, ripple, WRESP} from '../anime/hillside/wind';
+import {W, H, HOR, LOOP, wind, windLag, noise1, windInt, ripple, WRESP, WClass} from '../anime/hillside/wind';
 import {WMASK} from '../anime/hillside/trees';
 import {PAN, SUN, parY, pathX, pathHW, camera, ChristmasLight, ChristmasStar, Pumpkin} from '../anime/hillside/oneOak';
 import {rng, FlowerColorConfig, FlowerColorMode, RGB01, resolveFlowerPalette} from '../anime/hillside/grass';
-import {timeOfDay, TOD, isSouth, hasFogOverride, isWinterLike, isNewYearMidnightWindow} from '../anime/hillside/sky';
+import {timeOfDay, TOD, isSouth, hasFogOverride, isWinterLike, isNewYearMidnightWindow, Season} from '../anime/hillside/sky';
 import {weatherAt, WeatherState} from '../anime/hillside/weather';
+import {cropCanvasAlpha, releaseCanvas} from '../anime/tree/paintTree2';
 
 const TB = {x: 337, y: 1066};
 const SUNR = 520, MR = 88;
@@ -247,10 +248,11 @@ const DOF_WGSL = COMMON + FULLSCREEN + `
 @group(1) @binding(1) var src: texture_2d<f32>;
 @fragment fn fsH(i: FOut) -> @location(0) vec4f {
   let dx = 2.2 / U0.d.w;
+  let baseUv = vec2f(i.uv.x, 0.80 + i.uv.y * 0.20);
   var c = vec3f(0.0); var wsum = 0.0;
   for (var xx = -2; xx <= 2; xx = xx + 1) {
     let w = exp(-(f32(xx * xx)) * 0.4);
-    c = c + textureSample(src, samp, i.uv + vec2f(f32(xx) * dx, 0.0)).rgb * w;
+    c = c + textureSample(src, samp, baseUv + vec2f(f32(xx) * dx, 0.0)).rgb * w;
     wsum = wsum + w;
   }
   return vec4f(c / wsum, 1.0);
@@ -304,8 +306,9 @@ fn ripple(x: f32, y: f32, t: f32, hor: f32) -> f32 {
   let uv = i.uv;
   let px = uv.x*W; let py = uv.y*H;
   var c = textureSample(sceneTex, samp, uv).rgb;
+  let dofUv = vec2f(uv.x, clamp((uv.y - 0.80) / 0.20, 0.0, 1.0));
+  let dcv = textureSample(dofTex, samp, dofUv).rgb;
   if (U0.e.w > 0.5) { return vec4f(c, 1.0); }
-  let dcv = textureSample(dofTex, samp, uv).rgb;
   let dm = smoothstep(H*0.85, H*0.97, py);
   c = mix(c, dcv, dm);
   let gld = U0.j.y;
@@ -374,7 +377,9 @@ class Batcher {
   constructor(cap: number) { this.data = new Float32Array(cap * 16); }
   ensure() {
     if ((this.n + 1) * 16 > this.data.length) {
-      const nd = new Float32Array(this.data.length * 2);
+      const curInst = this.data.length / 16;
+      const nextInst = Math.max(this.n + 1, Math.ceil(curInst * 1.5));
+      const nd = new Float32Array(nextInst * 16);
       nd.set(this.data);
       this.data = nd;
     }
@@ -510,13 +515,13 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
         module: grassVS, entryPoint: 'vs', buffers: [
           {arrayStride: 8, stepMode: 'vertex', attributes: [{shaderLocation: 0, offset: 0, format: 'float32x2'}]},
           {
-            arrayStride: 88, stepMode: 'instance', attributes: [
+            arrayStride: 52, stepMode: 'instance', attributes: [
               {shaderLocation: 1, offset: 0, format: 'float32x2'},
               {shaderLocation: 2, offset: 8, format: 'float32x4'},
               {shaderLocation: 3, offset: 24, format: 'float32x4'},
-              {shaderLocation: 4, offset: 40, format: 'float32x4'},
-              {shaderLocation: 5, offset: 56, format: 'float32x4'},
-              {shaderLocation: 6, offset: 72, format: 'float32x4'},
+              {shaderLocation: 4, offset: 40, format: 'unorm8x4'},
+              {shaderLocation: 5, offset: 44, format: 'unorm8x4'},
+              {shaderLocation: 6, offset: 48, format: 'unorm8x4'},
             ],
           },
         ],
@@ -565,99 +570,131 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
   const globalsBuf = device.createBuffer({size: 320, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
   const globalsBG = device.createBindGroup({layout: bglGlobals, entries: [{binding: 0, resource: {buffer: globalsBuf}}]});
 
-  const coreTexCache = new WeakMap<HTMLCanvasElement, Tex>();
-  function uploadCanvas(c: HTMLCanvasElement): Tex {
-    const hit = coreTexCache.get(c);
-    if (hit) return hit;
-    const w = Math.max(1, c.width), h = Math.max(1, c.height);
-    const tex = device.createTexture({size: [w, h], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT});
-    device.queue.copyExternalImageToTexture({source: c}, {texture: tex}, [w, h]);
-    const view = tex.createView();
-    const bg = device.createBindGroup({layout: bglTex, entries: [{binding: 0, resource: sampler}, {binding: 1, resource: view}]});
-    const t: Tex = {tex, view, bg, w, h};
-    coreTexCache.set(c, t);
-    return t;
-  }
+  const coreTextures: GPUTexture[] = [];
+  const coreBuffers: GPUBuffer[] = [globalsBuf];
+  let coreTexBytes = 0;
+  let coreBufBytes = 320;
+  const trackCoreTex = (tex: GPUTexture, w: number, h: number) => {
+    coreTextures.push(tex);
+    coreTexBytes += w * h * 4;
+    return tex;
+  };
+  const trackCoreBuf = (buf: GPUBuffer, size: number) => {
+    coreBuffers.push(buf);
+    coreBufBytes += size;
+    return buf;
+  };
 
   function makeCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
     const c = document.createElement('canvas'); c.width = Math.max(1, Math.ceil(w)); c.height = Math.max(1, Math.ceil(h));
     return [c, c.getContext('2d')!];
   }
 
-  const [leafCanvas, lg] = makeCanvas(64, 64);
-  lg.translate(32, 32);
-  lg.fillStyle = '#fff';
-  lg.beginPath(); lg.moveTo(-26, 0); lg.quadraticCurveTo(-6, -22, 26, 0); lg.quadraticCurveTo(-6, 18, -26, 0); lg.fill();
-  const leafTex = uploadCanvas(leafCanvas);
+  function createGpuTex(w: number, h: number, track = true): Tex {
+    const tex = device.createTexture({size: [w, h], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT});
+    if (track) trackCoreTex(tex, w, h);
+    const view = tex.createView();
+    const bg = device.createBindGroup({layout: bglTex, entries: [{binding: 0, resource: sampler}, {binding: 1, resource: view}]});
+    return {tex, view, bg, w, h};
+  }
 
-  const [flowerCanvas, flg] = makeCanvas(64, 64);
-  {
+  function uploadAndRelease(c: HTMLCanvasElement): Tex {
+    const w = Math.max(1, c.width), h = Math.max(1, c.height);
+    const t = createGpuTex(w, h, true);
+    device.queue.copyExternalImageToTexture({source: c}, {texture: t.tex}, [w, h]);
+    releaseCanvas(c);
+    return t;
+  }
+
+  const refresh = (c: HTMLCanvasElement, T: Tex) => device.queue.copyExternalImageToTexture({source: c}, {texture: T.tex}, [T.w, T.h]);
+
+  const leafTex = (() => {
+    const [c, lg] = makeCanvas(64, 64);
+    lg.translate(32, 32);
+    lg.fillStyle = '#fff';
+    lg.beginPath(); lg.moveTo(-26, 0); lg.quadraticCurveTo(-6, -22, 26, 0); lg.quadraticCurveTo(-6, 18, -26, 0); lg.fill();
+    return uploadAndRelease(c);
+  })();
+
+  const flowerTex = (() => {
+    const [c, flg] = makeCanvas(64, 64);
     const FR = 20;
     flg.fillStyle = '#fff';
     for (let k = 0; k < 5; k++) {
       const an = k * 1.2566;
       flg.beginPath(); flg.ellipse(32 + Math.cos(an) * FR * 0.8, 32 + Math.sin(an) * FR * 0.55, FR * 0.62, FR * 0.42, an, 0, Math.PI * 2); flg.fill();
     }
-  }
-  const flowerTex = uploadCanvas(flowerCanvas);
+    return uploadAndRelease(c);
+  })();
 
-  const [flowerCenterCanvas, fcg] = makeCanvas(64, 64);
-  {
+  const flowerCenterTex = (() => {
+    const [c, fcg] = makeCanvas(64, 64);
     const FR = 20;
     fcg.fillStyle = '#fff';
     fcg.beginPath(); fcg.arc(32, 32, FR * 0.42, 0, Math.PI * 2); fcg.fill();
-  }
-  const flowerCenterTex = uploadCanvas(flowerCenterCanvas);
+    return uploadAndRelease(c);
+  })();
 
-  const [seedCanvas, sdg] = makeCanvas(48, 128);
-  sdg.fillStyle = '#dcd5a2';
-  sdg.beginPath(); sdg.ellipse(24, 64, 14, 38, 0, 0, Math.PI * 2); sdg.fill();
-  const seedTex = uploadCanvas(seedCanvas);
+  const seedTex = (() => {
+    const [c, sdg] = makeCanvas(48, 128);
+    sdg.fillStyle = '#dcd5a2';
+    sdg.beginPath(); sdg.ellipse(24, 64, 14, 38, 0, 0, Math.PI * 2); sdg.fill();
+    return uploadAndRelease(c);
+  })();
 
-  const [moteCanvas, mg] = makeCanvas(64, 64);
-  const mgrad = mg.createRadialGradient(32, 32, 0, 32, 32, 32);
-  mgrad.addColorStop(0, 'rgba(255,255,255,1)'); mgrad.addColorStop(0.35, 'rgba(255,255,255,0.55)'); mgrad.addColorStop(1, 'rgba(255,255,255,0)');
-  mg.fillStyle = mgrad; mg.fillRect(0, 0, 64, 64);
-  const moteTex = uploadCanvas(moteCanvas);
+  const moteTex = (() => {
+    const [c, mg] = makeCanvas(64, 64);
+    const mgrad = mg.createRadialGradient(32, 32, 0, 32, 32, 32);
+    mgrad.addColorStop(0, 'rgba(255,255,255,1)'); mgrad.addColorStop(0.35, 'rgba(255,255,255,0.55)'); mgrad.addColorStop(1, 'rgba(255,255,255,0)');
+    mg.fillStyle = mgrad; mg.fillRect(0, 0, 64, 64);
+    return uploadAndRelease(c);
+  })();
 
-  const [starPointCanvas, spg] = makeCanvas(64, 64);
-  const spgrad = spg.createRadialGradient(32, 32, 0, 32, 32, 32);
-  spgrad.addColorStop(0, 'rgba(255,255,255,1)');
-  spgrad.addColorStop(0.24, 'rgba(255,255,255,0.96)');
-  spgrad.addColorStop(0.52, 'rgba(255,255,255,0.36)');
-  spgrad.addColorStop(1, 'rgba(255,255,255,0)');
-  spg.fillStyle = spgrad; spg.fillRect(0, 0, 64, 64);
-  const starPointTex = uploadCanvas(starPointCanvas);
+  const starPointTex = (() => {
+    const [c, spg] = makeCanvas(64, 64);
+    const spgrad = spg.createRadialGradient(32, 32, 0, 32, 32, 32);
+    spgrad.addColorStop(0, 'rgba(255,255,255,1)');
+    spgrad.addColorStop(0.24, 'rgba(255,255,255,0.96)');
+    spgrad.addColorStop(0.52, 'rgba(255,255,255,0.36)');
+    spgrad.addColorStop(1, 'rgba(255,255,255,0)');
+    spg.fillStyle = spgrad; spg.fillRect(0, 0, 64, 64);
+    return uploadAndRelease(c);
+  })();
 
-  const [starGlintCanvas, sgg] = makeCanvas(64, 64);
-  const sggrad = sgg.createRadialGradient(32, 32, 0, 32, 32, 24);
-  sggrad.addColorStop(0, 'rgba(255,255,255,0.85)');
-  sggrad.addColorStop(0.35, 'rgba(255,255,255,0.22)');
-  sggrad.addColorStop(1, 'rgba(255,255,255,0)');
-  sgg.fillStyle = sggrad; sgg.fillRect(0, 0, 64, 64);
-  sgg.fillStyle = 'rgba(255,255,255,0.85)';
-  sgg.beginPath(); sgg.ellipse(32, 32, 30, 1.3, 0, 0, Math.PI * 2); sgg.fill();
-  sgg.beginPath(); sgg.ellipse(32, 32, 1.3, 30, 0, 0, Math.PI * 2); sgg.fill();
-  const starGlintTex = uploadCanvas(starGlintCanvas);
+  const starGlintTex = (() => {
+    const [c, sgg] = makeCanvas(64, 64);
+    const sggrad = sgg.createRadialGradient(32, 32, 0, 32, 32, 24);
+    sggrad.addColorStop(0, 'rgba(255,255,255,0.85)');
+    sggrad.addColorStop(0.35, 'rgba(255,255,255,0.22)');
+    sggrad.addColorStop(1, 'rgba(255,255,255,0)');
+    sgg.fillStyle = sggrad; sgg.fillRect(0, 0, 64, 64);
+    sgg.fillStyle = 'rgba(255,255,255,0.85)';
+    sgg.beginPath(); sgg.ellipse(32, 32, 30, 1.3, 0, 0, Math.PI * 2); sgg.fill();
+    sgg.beginPath(); sgg.ellipse(32, 32, 1.3, 30, 0, 0, Math.PI * 2); sgg.fill();
+    return uploadAndRelease(c);
+  })();
 
-  const [moonHaloCanvas, mhg] = makeCanvas(256, 256);
-  const mhgrad = mhg.createRadialGradient(128, 128, 0, 128, 128, 128);
-  mhgrad.addColorStop(0, 'rgba(255,255,255,1)');
-  mhgrad.addColorStop(0.18, 'rgba(255,255,255,0.68)');
-  mhgrad.addColorStop(0.45, 'rgba(255,255,255,0.24)');
-  mhgrad.addColorStop(0.75, 'rgba(255,255,255,0.06)');
-  mhgrad.addColorStop(1, 'rgba(255,255,255,0)');
-  mhg.fillStyle = mhgrad; mhg.fillRect(0, 0, 256, 256);
-  const moonHaloTex = uploadCanvas(moonHaloCanvas);
+  const moonHaloTex = (() => {
+    const [c, mhg] = makeCanvas(128, 128);
+    const mhgrad = mhg.createRadialGradient(64, 64, 0, 64, 64, 64);
+    mhgrad.addColorStop(0, 'rgba(255,255,255,1)');
+    mhgrad.addColorStop(0.18, 'rgba(255,255,255,0.68)');
+    mhgrad.addColorStop(0.45, 'rgba(255,255,255,0.24)');
+    mhgrad.addColorStop(0.75, 'rgba(255,255,255,0.06)');
+    mhgrad.addColorStop(1, 'rgba(255,255,255,0)');
+    mhg.fillStyle = mhgrad; mhg.fillRect(0, 0, 128, 128);
+    return uploadAndRelease(c);
+  })();
 
-  // Christmas tree topper star texture (128 x 128)
-  const starTex = (() => {
-    const [c, sg2] = makeCanvas(128, 128);
-    const ag = sg2.createRadialGradient(64, 64, 0, 64, 64, 62);
-    ag.addColorStop(0, 'rgba(255,244,175,0.95)'); ag.addColorStop(0.38, 'rgba(255,204,76,0.45)'); ag.addColorStop(1, 'rgba(255,180,40,0)');
-    sg2.fillStyle = ag; sg2.fillRect(0, 0, 128, 128);
-    // delicate anime cross-flare rays
-    sg2.fillStyle = 'rgba(255,248,210,0.8)';
+  function buildChristmasTextures(upload: (c: HTMLCanvasElement) => Tex) {
+    // Christmas tree topper star texture (128 x 128)
+    const starTex = (() => {
+      const [c, sg2] = makeCanvas(128, 128);
+      const ag = sg2.createRadialGradient(64, 64, 0, 64, 64, 62);
+      ag.addColorStop(0, 'rgba(255,244,175,0.95)'); ag.addColorStop(0.38, 'rgba(255,204,76,0.45)'); ag.addColorStop(1, 'rgba(255,180,40,0)');
+      sg2.fillStyle = ag; sg2.fillRect(0, 0, 128, 128);
+      // delicate anime cross-flare rays
+      sg2.fillStyle = 'rgba(255,248,210,0.8)';
     sg2.beginPath(); sg2.ellipse(64, 64, 52, 2.2, 0, 0, Math.PI * 2); sg2.fill();
     sg2.beginPath(); sg2.ellipse(64, 64, 2.2, 52, 0, 0, Math.PI * 2); sg2.fill();
     // 5-pointed golden star
@@ -671,13 +708,13 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
     const stg = sg2.createLinearGradient(64, 34, 64, 92);
     stg.addColorStop(0, '#fff7cc'); stg.addColorStop(0.55, '#ffd24c'); stg.addColorStop(1, '#e69b22');
     sg2.fillStyle = stg; sg2.fill();
-    sg2.fillStyle = 'rgba(255,255,245,0.95)';
-    sg2.beginPath(); sg2.arc(64, 63, 6.5, 0, Math.PI * 2); sg2.fill();
-    return uploadCanvas(c);
-  })();
+      sg2.fillStyle = 'rgba(255,255,245,0.95)';
+      sg2.beginPath(); sg2.arc(64, 63, 6.5, 0, Math.PI * 2); sg2.fill();
+      return upload(c);
+    })();
 
-  // distant flying Santa sleigh + 5 galloping reindeer silhouette (512 x 128, white mask tinted per TOD)
-  const sleighTex = (() => {
+    // distant flying Santa sleigh + 5 galloping reindeer silhouette (512 x 128, white mask tinted per TOD)
+    const sleighTex = (() => {
     const [c, sg2] = makeCanvas(512, 128);
     sg2.fillStyle = '#ffffff';
     sg2.strokeStyle = '#ffffff';
@@ -788,13 +825,16 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
     drawReindeer(262, 68, 0.86, 1.4);
     drawReindeer(336, 66, 0.90, 2.3);
     drawReindeer(368, 59, 0.90, 0.8);
-    drawReindeer(448, 51, 0.95, 1.8);
-    return uploadCanvas(c);
-  })();
+      drawReindeer(448, 51, 0.95, 1.8);
+      return upload(c);
+    })();
+    return {starTex, sleighTex};
+  }
 
-  // Halloween jack-o'-lantern & heirloom pumpkin textures (6 variants: 256x256 body + emissive carved face mask)
-  const pumpkinTex: Tex[] = [];
-  const pumpkinGlowTex: (Tex | null)[] = [];
+  function buildHalloweenTextures(upload: (c: HTMLCanvasElement) => Tex) {
+    // Halloween jack-o'-lantern & heirloom pumpkin textures (6 variants: 256x256 body + emissive carved face mask)
+    const pumpkinTex: Tex[] = [];
+    const pumpkinGlowTex: (Tex | null)[] = [];
   {
     type PumpkinSpec = {
       rx: number; ry: number; lobes: number; stemLean: number; stemH: number;
@@ -1250,12 +1290,13 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
         gg.fillRect(0, 0, 256, 256);
         gg.restore();
 
-        pumpkinGlowTex.push(uploadCanvas(gc));
+        pumpkinGlowTex.push(upload(gc));
       } else {
+        releaseCanvas(gc);
         pumpkinGlowTex.push(null);
       }
 
-      pumpkinTex.push(uploadCanvas(bc));
+      pumpkinTex.push(upload(bc));
     }
   }
 
@@ -1286,8 +1327,10 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
       }
       bg.restore();
     }
-    return uploadCanvas(c);
+    return upload(c);
   })();
+  return {pumpkinTex, pumpkinGlowTex, batTex};
+  }
 
   // 4-frame distant bird silhouette strip (192 x 48, white mask tinted per TOD/haze)
   const birdTex = (() => {
@@ -1311,7 +1354,7 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
         bg.stroke();
       }
     }
-    return uploadCanvas(c);
+    return uploadAndRelease(c);
   })();
 
   // 4-frame anime butterfly strip (256 x 64, white mask tinted per butterfly)
@@ -1347,7 +1390,7 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
       }
       bg.restore();
     }
-    return uploadCanvas(c);
+    return uploadAndRelease(c);
   })();
 
   // delicate dandelion / pollen puff texture (64 x 64)
@@ -1377,20 +1420,20 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
     pg.beginPath();
     pg.arc(32, 46, 2.2, 0, Math.PI * 2);
     pg.fill();
-    return uploadCanvas(c);
+    return uploadAndRelease(c);
   })();
 
-  // subtle Milky Way galactic band (960 x 360) drawn behind stars on dark moonless nights
+  // subtle Milky Way galactic band (480 x 180, half-res) drawn behind stars on dark moonless nights
   const milkyWayTex = (() => {
-    const MW = 960, MH = 360;
+    const MW = 480, MH = 180;
     const [c, mg2] = makeCanvas(MW, MH);
     const r = rng(7741);
-    mg2.filter = 'blur(18px)';
+    mg2.filter = 'blur(9px)';
     for (let i = 0; i < 42; i++) {
       const u = i / 41;
-      const x = 70 + u * (MW - 140) + (r() - 0.5) * 44;
-      const y = MH * 0.52 + (r() - 0.5) * 58;
-      const rx = 65 + r() * 95, ry = 32 + r() * 48;
+      const x = 35 + u * (MW - 70) + (r() - 0.5) * 22;
+      const y = MH * 0.52 + (r() - 0.5) * 29;
+      const rx = 32.5 + r() * 47.5, ry = 16 + r() * 24;
       const edge = Math.sin(Math.PI * u);
       const a = (0.045 + r() * 0.055) * edge;
       mg2.fillStyle = r() < 0.3 ? `rgba(178,196,245,${a})` : `rgba(148,170,235,${a})`;
@@ -1398,12 +1441,12 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
       mg2.ellipse(x, y, rx, ry, (r() - 0.5) * 0.35, 0, Math.PI * 2);
       mg2.fill();
     }
-    mg2.filter = 'blur(10px)';
+    mg2.filter = 'blur(5px)';
     for (let i = 0; i < 36; i++) {
       const u = 0.08 + r() * 0.84;
-      const x = 60 + u * (MW - 120) + (r() - 0.5) * 30;
-      const y = MH * 0.52 + (r() - 0.5) * 26;
-      const rx = 24 + r() * 48, ry = 10 + r() * 18;
+      const x = 30 + u * (MW - 60) + (r() - 0.5) * 15;
+      const y = MH * 0.52 + (r() - 0.5) * 13;
+      const rx = 12 + r() * 24, ry = 5 + r() * 9;
       const a = (0.04 + r() * 0.05) * Math.sin(Math.PI * u);
       mg2.fillStyle = r() < 0.35 ? `rgba(246,232,215,${a})` : `rgba(210,224,255,${a})`;
       mg2.beginPath();
@@ -1412,25 +1455,27 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
     }
     // subtle dark dust rift down the spine
     mg2.globalCompositeOperation = 'destination-out';
-    mg2.filter = 'blur(14px)';
+    mg2.filter = 'blur(7px)';
     for (let i = 0; i < 16; i++) {
       const u = 0.14 + (i / 15) * 0.72;
-      const x = 60 + u * (MW - 120) + (r() - 0.5) * 25;
-      const y = MH * 0.52 + (r() - 0.5) * 14;
+      const x = 30 + u * (MW - 60) + (r() - 0.5) * 12.5;
+      const y = MH * 0.52 + (r() - 0.5) * 7;
       mg2.fillStyle = `rgba(0,0,0,${0.18 + r() * 0.16})`;
       mg2.beginPath();
-      mg2.ellipse(x, y, 42 + r() * 44, 10 + r() * 14, (r() - 0.5) * 0.2, 0, Math.PI * 2);
+      mg2.ellipse(x, y, 21 + r() * 22, 5 + r() * 7, (r() - 0.5) * 0.2, 0, Math.PI * 2);
       mg2.fill();
     }
-    return uploadCanvas(c);
+    return uploadAndRelease(c);
   })();
 
-  // soft post-rain rainbow arc (1024 x 512)
-  const rainbowTex = (() => {
-    const RW = 1024, RH = 512;
+  // lazy soft post-rain rainbow arc (512 x 256)
+  let rainbowTex: Tex | null = null;
+  function getRainbowTex(): Tex {
+    if (rainbowTex) return rainbowTex;
+    const RW = 512, RH = 256;
     const [c, rg] = makeCanvas(RW, RH);
     const cx = RW * 0.5, cy = RH * 1.02;
-    const r0 = 330, r1 = 445;
+    const r0 = 165, r1 = 222.5;
     const grad = rg.createRadialGradient(cx, cy, r0, cx, cy, r1);
     grad.addColorStop(0.0, 'rgba(130,115,245,0)');
     grad.addColorStop(0.14, 'rgba(138,125,250,0.22)');
@@ -1449,8 +1494,9 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
     fadeY.addColorStop(1, 'rgba(0,0,0,0)');
     rg.fillStyle = fadeY;
     rg.fillRect(0, 0, RW, RH);
-    return uploadCanvas(c);
-  })();
+    rainbowTex = uploadAndRelease(c);
+    return rainbowTex;
+  }
 
   // rustic trail lantern post + warm emissive window (128 x 192)
   const [lanternTex, lanternGlowTex] = (() => {
@@ -1511,44 +1557,53 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
     gg.fillRect(cx - 1, 38, 2, 31);
     gg.fillRect(cx - 10, 52, 20, 2);
 
-    return [uploadCanvas(bc), uploadCanvas(gc)];
+    return [uploadAndRelease(bc), uploadAndRelease(gc)];
   })();
 
-  const [shadowCanvas, sg] = makeCanvas(128, 128);
-  const sgrad = sg.createRadialGradient(64, 64, 0, 64, 64, 64);
-  sgrad.addColorStop(0, 'rgba(30,44,70,0.85)'); sgrad.addColorStop(0.55, 'rgba(46,64,92,0.4)'); sgrad.addColorStop(1, 'rgba(60,80,100,0)');
-  sg.fillStyle = sgrad; sg.fillRect(0, 0, 128, 128);
-  const shadowTex = uploadCanvas(shadowCanvas);
+  const shadowTex = (() => {
+    const [c, sg] = makeCanvas(128, 128);
+    const sgrad = sg.createRadialGradient(64, 64, 0, 64, 64, 64);
+    sgrad.addColorStop(0, 'rgba(30,44,70,0.85)'); sgrad.addColorStop(0.55, 'rgba(46,64,92,0.4)'); sgrad.addColorStop(1, 'rgba(60,80,100,0)');
+    sg.fillStyle = sgrad; sg.fillRect(0, 0, 128, 128);
+    return uploadAndRelease(c);
+  })();
 
   // ---- day & night sky textures ----
-  const refresh = (c: HTMLCanvasElement, T: Tex) => device.queue.copyExternalImageToTexture({source: c}, {texture: T.tex}, [T.w, T.h]);
-  // sun: soft halo + disk (formerly baked into the sky), drawn live so it can sink and warm at dusk
-  const [sunCanvas, sug] = makeCanvas(SUNR * 2, SUNR * 2);
-  for (const [rad, a] of [[520, 0.24], [220, 0.45], [80, 0.85]] as const) {
-    const gr = sug.createRadialGradient(SUNR, SUNR, 0, SUNR, SUNR, rad);
-    gr.addColorStop(0, `rgba(255,244,210,${a})`); gr.addColorStop(1, 'rgba(255,244,210,0)');
-    sug.fillStyle = gr; sug.fillRect(0, 0, SUNR * 2, SUNR * 2);
-  }
-  sug.fillStyle = '#fffdf2'; sug.beginPath(); sug.arc(SUNR, SUNR, 30, 0, Math.PI * 2); sug.fill();
-  const sunTex = uploadCanvas(sunCanvas);
-  // sky gradient overlay (re-painted when the colours drift)
-  const [skyGradCanvas, skg] = makeCanvas(4, 256);
-  const skyGradTex = uploadCanvas(skyGradCanvas);
+  // sun: soft halo (256x256) + crisp disk (128x128) replacing 1040x1040
+  const sunHaloTex = (() => {
+    const [c, sug] = makeCanvas(256, 256);
+    const s = 256 / (SUNR * 2);
+    for (const [rad, a] of [[520, 0.24], [220, 0.45], [80, 0.85]] as const) {
+      const gr = sug.createRadialGradient(128, 128, 0, 128, 128, rad * s);
+      gr.addColorStop(0, `rgba(255,244,210,${a})`); gr.addColorStop(1, 'rgba(255,244,210,0)');
+      sug.fillStyle = gr; sug.fillRect(0, 0, 256, 256);
+    }
+    return uploadAndRelease(c);
+  })();
+  const sunDiskTex = (() => {
+    const [c, sug] = makeCanvas(128, 128);
+    sug.fillStyle = '#fffdf2'; sug.beginPath(); sug.arc(64, 64, 60, 0, Math.PI * 2); sug.fill();
+    return uploadAndRelease(c);
+  })();
+
+  // sky gradient overlay (1 x 256, re-painted when the colours drift)
+  const skyGradTex = createGpuTex(1, 256, true);
   let skyKey = '';
   const css = (c: number[]) => `rgb(${Math.round(c[0] * 255)},${Math.round(c[1] * 255)},${Math.round(c[2] * 255)})`;
   function updateSkyGrad(tod: TOD) {
     const key = css(tod.skyTop) + css(tod.skyMid) + css(tod.skyHor);
     if (key === skyKey) return;
     skyKey = key;
+    const [c, skg] = makeCanvas(1, 256);
     const gr = skg.createLinearGradient(0, 0, 0, 256);
     const hf = HOR / (HOR + 40);
     gr.addColorStop(0, css(tod.skyTop)); gr.addColorStop(hf * 0.62, css(tod.skyMid)); gr.addColorStop(hf, css(tod.skyHor)); gr.addColorStop(1, css(tod.skyHor));
-    skg.fillStyle = gr; skg.fillRect(0, 0, 4, 256);
-    refresh(skyGradCanvas, skyGradTex);
+    skg.fillStyle = gr; skg.fillRect(0, 0, 1, 256);
+    refresh(c, skyGradTex);
+    releaseCanvas(c);
   }
   // moon: shaded sphere with maria, craters, luminous limb & earthshine (re-painted as the phase advances)
-  const [moonCanvas, mog] = makeCanvas(MR * 2 + 4, MR * 2 + 4);
-  const moonTex = uploadCanvas(moonCanvas);
+  const moonTex = createGpuTex(MR * 2 + 4, MR * 2 + 4, true);
   const maria: [number, number, number, number][] = [];
   const craters: [number, number, number, number][] = [];
   {
@@ -1560,7 +1615,9 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
   function updateMoon(phase: number) {
     if (moonDrawn >= 0 && Math.abs(phase - moonDrawn) < 0.002) return;
     moonDrawn = phase;
-    const S = MR * 2 + 4, img = mog.createImageData(S, S), D = img.data;
+    const S = MR * 2 + 4;
+    const [moonCanvas, mog] = makeCanvas(S, S);
+    const img = mog.createImageData(S, S), D = img.data;
     const th = 2 * Math.PI * phase, sx = isSouth() ? -1 : 1;
     const Lx = Math.sin(th) * sx, Lz = -Math.cos(th);
     for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
@@ -1588,10 +1645,11 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
     }
     mog.putImageData(img, 0, 0);
     refresh(moonCanvas, moonTex);
+    releaseCanvas(moonCanvas);
   }
   // meteor streak: bright head on the right, fading tail to the left
-  const [streakCanvas, stg] = makeCanvas(256, 16);
-  {
+  const streakTex = (() => {
+    const [c, stg] = makeCanvas(256, 16);
     const gx = stg.createLinearGradient(0, 0, 256, 0);
     gx.addColorStop(0, 'rgba(255,255,255,0)'); gx.addColorStop(0.75, 'rgba(255,255,255,0.55)'); gx.addColorStop(0.97, 'rgba(255,255,255,1)'); gx.addColorStop(1, 'rgba(255,255,255,0)');
     stg.fillStyle = gx; stg.fillRect(0, 0, 256, 16);
@@ -1599,39 +1657,45 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
     const gy = stg.createLinearGradient(0, 0, 0, 16);
     gy.addColorStop(0, 'rgba(255,255,255,0)'); gy.addColorStop(0.5, 'rgba(255,255,255,1)'); gy.addColorStop(1, 'rgba(255,255,255,0)');
     stg.fillStyle = gy; stg.fillRect(0, 0, 256, 16);
-  }
-  const streakTex = uploadCanvas(streakCanvas);
-  // star field: points on slow circles around a pole below the horizon, turning with sidereal time
+    return uploadAndRelease(c);
+  })();
+  // star field packed in Float32Array: [a, r, mSigned (negative = faint), colR, colG, colB, tw, ph]
   const STAR_CX = W * 0.5, STAR_CY = HOR + 2200;
-  const stars: {a: number; r: number; m: number; col: [number, number, number]; tw: number; ph: number; faint?: boolean}[] = [];
+  const STAR_COUNT = 3600 + 240 + 1600;
+  const starsBuf = new Float32Array(STAR_COUNT * 8);
   {
     const r = rng(9091), R0 = 2200, R1 = 3080;
+    let si = 0;
+    const pushStar = (a: number, rad: number, m: number, cr: number, cg: number, cb: number, tw: number, ph: number, faint: boolean) => {
+      const o = si * 8;
+      starsBuf[o] = a; starsBuf[o + 1] = rad; starsBuf[o + 2] = faint ? -m : m;
+      starsBuf[o + 3] = cr; starsBuf[o + 4] = cg; starsBuf[o + 5] = cb;
+      starsBuf[o + 6] = tw; starsBuf[o + 7] = ph;
+      si++;
+    };
     for (let i = 0; i < 3600; i++) {
-      const k = r(), m = Math.pow(r(), 2.2);
-      const ct = r();
-      const col: [number, number, number] = ct < 0.22 ? [0.76, 0.87, 1] : ct < 0.36 ? [1, 0.90, 0.74] : [1, 0.99, 0.96];
-      stars.push({a: r() * Math.PI * 2, r: Math.sqrt(R0 * R0 + (R1 * R1 - R0 * R0) * k), m, col, tw: 0.7 + r() * 2.4, ph: r() * 6.28});
+      const k = r(), m = Math.pow(r(), 2.2), ct = r();
+      const cr = ct < 0.22 ? 0.76 : 1, cg = ct < 0.22 ? 0.87 : ct < 0.36 ? 0.90 : 0.99, cb = ct < 0.22 ? 1 : ct < 0.36 ? 0.74 : 0.96;
+      pushStar(r() * Math.PI * 2, Math.sqrt(R0 * R0 + (R1 * R1 - R0 * R0) * k), m, cr, cg, cb, 0.7 + r() * 2.4, r() * 6.28, false);
     }
     for (let i = 0; i < 240; i++) {
-      const k = r(), m = 0.58 + 0.42 * r();
-      const ct = r();
-      const col: [number, number, number] = ct < 0.28 ? [0.80, 0.90, 1] : ct < 0.45 ? [1, 0.92, 0.78] : [1, 0.99, 0.96];
-      stars.push({a: r() * Math.PI * 2, r: Math.sqrt(R0 * R0 + (R1 * R1 - R0 * R0) * k), m, col, tw: 0.9 + r() * 2.2, ph: r() * 6.28});
+      const k = r(), m = 0.58 + 0.42 * r(), ct = r();
+      const cr = ct < 0.28 ? 0.80 : 1, cg = ct < 0.28 ? 0.90 : ct < 0.45 ? 0.92 : 0.99, cb = ct < 0.28 ? 1 : ct < 0.45 ? 0.78 : 0.96;
+      pushStar(r() * Math.PI * 2, Math.sqrt(R0 * R0 + (R1 * R1 - R0 * R0) * k), m, cr, cg, cb, 0.9 + r() * 2.2, r() * 6.28, false);
     }
     for (let i = 0; i < 1600; i++) {
-      const k = r(), m = 0.10 + r() * 0.35;
-      const ct = r();
-      const col: [number, number, number] = ct < 0.28 ? [0.78, 0.87, 1] : [0.98, 0.99, 1];
-      stars.push({a: r() * Math.PI * 2, r: Math.sqrt(R0 * R0 + (R1 * R1 - R0 * R0) * k), m, col, tw: 0.5 + r() * 1.6, ph: r() * 6.28, faint: true});
+      const k = r(), m = 0.10 + r() * 0.35, ct = r();
+      const cr = ct < 0.28 ? 0.78 : 0.98, cg = ct < 0.28 ? 0.87 : 0.99, cb = 1;
+      pushStar(r() * Math.PI * 2, Math.sqrt(R0 * R0 + (R1 * R1 - R0 * R0) * k), m, cr, cg, cb, 0.5 + r() * 1.6, r() * 6.28, true);
     }
   }
-  // procedural seamless fog textures (1024 x 256)
+  // procedural seamless fog textures (512 x 128, half-res)
   function makeFogTex(seed: number): Tex {
-    const FW = 1024, FH = 256;
+    const FW = 512, FH = 128;
     const [c, g] = makeCanvas(FW, FH);
     const r = rng(seed);
     for (let i = 0; i < 64; i++) {
-      const x = r() * FW, y = FH * (0.24 + r() * 0.52), rx = 110 + r() * 190, ry = 32 + r() * 54;
+      const x = r() * FW, y = FH * (0.24 + r() * 0.52), rx = 55 + r() * 95, ry = 16 + r() * 27;
       const a = 0.13 + r() * 0.11;
       for (const ox of [-FW, 0, FW]) {
         g.save();
@@ -1654,14 +1718,14 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
     vg.addColorStop(1, 'rgba(255,255,255,0)');
     g.fillStyle = vg;
     g.fillRect(0, 0, FW, FH);
-    return uploadCanvas(c);
+    return uploadAndRelease(c);
   }
   const fogTexA = makeFogTex(6101);
   const fogTexB = makeFogTex(6203);
 
-  // overcast storm cloud ceiling (1024 x 320, seamless horizontally)
+  // overcast storm cloud ceiling (512 x 160, half-res, seamless horizontally)
   const overcastTex = (() => {
-    const OW = 1024, OH = 320;
+    const OW = 512, OH = 160;
     const [c, g] = makeCanvas(OW, OH);
     const r = rng(7109);
     const topG = g.createLinearGradient(0, 0, 0, OH);
@@ -1671,7 +1735,7 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
     g.fillStyle = topG;
     g.fillRect(0, 0, OW, OH);
     for (let i = 0; i < 46; i++) {
-      const x = r() * OW, y = OH * (0.1 + r() * 0.65), rx = 100 + r() * 180, ry = 36 + r() * 58;
+      const x = r() * OW, y = OH * (0.1 + r() * 0.65), rx = 50 + r() * 90, ry = 18 + r() * 29;
       const dark = r() < 0.55;
       const col = dark ? '88,98,118' : '228,234,244';
       const al = dark ? 0.14 + r() * 0.16 : 0.1 + r() * 0.12;
@@ -1695,7 +1759,7 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
     vg.addColorStop(1, 'rgba(255,255,255,0)');
     g.fillStyle = vg;
     g.fillRect(0, 0, OW, OH);
-    return uploadCanvas(c);
+    return uploadAndRelease(c);
   })();
 
   // rain streak texture (12 x 128): tapered downward streak
@@ -1715,7 +1779,7 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
     gx.addColorStop(1, 'rgba(255,255,255,0)');
     g.fillStyle = gx;
     g.fillRect(0, 0, 12, 128);
-    return uploadCanvas(c);
+    return uploadAndRelease(c);
   })();
 
   // rain splash ring + spray dots (48 x 24)
@@ -1728,7 +1792,7 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
     for (const [dx, dy, r] of [[-7, 9, 1.4], [0, 6, 1.5], [8, 10, 1.3], [-12, 13, 1.1], [13, 13, 1.1]]) {
       g.beginPath(); g.arc(24 + dx, dy, r, 0, Math.PI * 2); g.fill();
     }
-    return uploadCanvas(c);
+    return uploadAndRelease(c);
   })();
 
   // crisp anime snowflake (32 x 32)
@@ -1741,17 +1805,17 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
     gr.addColorStop(1, 'rgba(255,255,255,0)');
     g.fillStyle = gr;
     g.fillRect(0, 0, 32, 32);
-    return uploadCanvas(c);
+    return uploadAndRelease(c);
   })();
 
-  // forked lightning bolt canvas (512 x 720, rebuilt only when boltSeed changes)
-  const [boltCanvas, blg] = makeCanvas(512, 720);
-  const boltTex = uploadCanvas(boltCanvas);
+  // lazy forked lightning bolt texture (512 x 720, allocated & rebuilt only on strike)
+  let boltTex: Tex | null = null;
   let lastBoltSeed = -999999;
-  function updateBolt(seed: number) {
-    if (seed === lastBoltSeed) return;
+  function getBoltTex(seed: number): Tex {
+    if (!boltTex) boltTex = createGpuTex(512, 720, true);
+    if (seed === lastBoltSeed) return boltTex;
     lastBoltSeed = seed;
-    blg.clearRect(0, 0, 512, 720);
+    const [boltCanvas, blg] = makeCanvas(512, 720);
     const r = rng(Math.abs(seed * 7919) + 17);
     const segs: {x0: number; y0: number; x1: number; y1: number; w: number}[] = [];
     const build = (x0: number, y0: number, x1: number, y1: number, disp: number, depth: number, w: number) => {
@@ -1789,6 +1853,8 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
     strokeAll('rgba(195,228,255,0.85)', 2.4, 3);
     strokeAll('rgba(255,255,255,1)', 1.0, 0);
     refresh(boltCanvas, boltTex);
+    releaseCanvas(boltCanvas);
+    return boltTex;
   }
 
   // pre-seeded rain drops (960 across 3 depth strata), ground splashes (90), snow flakes (680 across 3 depth strata)
@@ -1913,20 +1979,20 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
     const a = r * 2, b = r * 2 + 1, c = (r + 1) * 2, d = (r + 1) * 2 + 1;
     idx.push(a, c, b, b, c, d);
   }
-  const tplBuf = device.createBuffer({size: tpl.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST});
+  const tplBuf = trackCoreBuf(device.createBuffer({size: tpl.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST}), tpl.byteLength);
   device.queue.writeBuffer(tplBuf, 0, tpl);
-  const idxBuf = device.createBuffer({size: idx.length * 2, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST});
+  const idxBuf = trackCoreBuf(device.createBuffer({size: idx.length * 2, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST}), idx.length * 2);
   device.queue.writeBuffer(idxBuf, 0, new Uint16Array(idx));
 
-  const sceneTex = device.createTexture({size: [W, H], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING});
+  const sceneTex = trackCoreTex(device.createTexture({size: [W, H], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING}), W, H);
   const sceneView = sceneTex.createView();
   const BW = Math.max(1, W >> 2), BH = Math.max(1, H >> 2);
-  const bloomA = device.createTexture({size: [BW, BH], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING});
-  const bloomB = device.createTexture({size: [BW, BH], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING});
+  const bloomA = trackCoreTex(device.createTexture({size: [BW, BH], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING}), BW, BH);
+  const bloomB = trackCoreTex(device.createTexture({size: [BW, BH], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING}), BW, BH);
   const bloomAView = bloomA.createView(), bloomBView = bloomB.createView();
-  const DW = Math.max(1, W >> 1), DH = Math.max(1, H >> 1);
-  const dofTemp = device.createTexture({size: [DW, DH], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING});
-  const dofTex = device.createTexture({size: [DW, DH], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING});
+  const DW = Math.max(1, W >> 1), DH = Math.max(1, Math.ceil((H >> 1) * 0.20));
+  const dofTemp = trackCoreTex(device.createTexture({size: [DW, DH], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING}), DW, DH);
+  const dofTex = trackCoreTex(device.createTexture({size: [DW, DH], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING}), DW, DH);
   const dofTempView = dofTemp.createView(), dofView = dofTex.createView();
 
   const brightBG = device.createBindGroup({layout: bglPostTex1, entries: [
@@ -1949,12 +2015,15 @@ export async function initGpuCore(canvas: HTMLCanvasElement) {
     globalsBuf, globalsBG, tplBuf, idxBuf, idxLen: idx.length,
     sceneView, bloomAView, bloomBView, dofTempView, dofView, BW, BH, DW, DH,
     brightBG, blurHBG, blurVBG, dofHBG, dofVBG, finalBG,
-    leafTex, flowerTex, flowerCenterTex, seedTex, moteTex, starPointTex, starGlintTex, moonHaloTex, starTex, sleighTex,
-    pumpkinTex, pumpkinGlowTex, batTex, birdTex, butterflyTex, seedPuffTex, milkyWayTex, rainbowTex, lanternTex, lanternGlowTex, shadowTex,
-    sunTex, skyGradTex, updateSkyGrad, moonTex, updateMoon, streakTex,
-    stars, STAR_CX, STAR_CY, fogTexA, fogTexB, overcastTex,
-    rainTex, splashTex, snowTex, boltTex, updateBolt,
+    leafTex, flowerTex, flowerCenterTex, seedTex, moteTex, starPointTex, starGlintTex, moonHaloTex,
+    buildChristmasTextures, buildHalloweenTextures,
+    birdTex, butterflyTex, seedPuffTex, milkyWayTex, getRainbowTex, lanternTex, lanternGlowTex, shadowTex,
+    sunHaloTex, sunDiskTex, skyGradTex, updateSkyGrad, moonTex, updateMoon, streakTex,
+    starsBuf, STAR_COUNT, STAR_CX, STAR_CY, fogTexA, fogTexB, overcastTex,
+    rainTex, splashTex, snowTex, getBoltTex,
     rainDrops, splashes, snowFlakes, bats, butterflies, dandelionSeeds, flies,
+    coreTextures, coreBuffers,
+    getStats: () => ({coreTexBytes, coreBufBytes}),
   };
 }
 
@@ -1966,29 +2035,33 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
     globalsBuf, globalsBG, tplBuf, idxBuf, idxLen,
     sceneView, bloomAView, bloomBView, dofTempView, dofView, BW, BH, DW, DH,
     brightBG, blurHBG, blurVBG, dofHBG, dofVBG, finalBG,
-    leafTex, flowerTex, flowerCenterTex, seedTex, moteTex, starPointTex, starGlintTex, moonHaloTex, starTex, sleighTex,
-    pumpkinTex, pumpkinGlowTex, batTex, birdTex, butterflyTex, seedPuffTex, milkyWayTex, rainbowTex, lanternTex, lanternGlowTex, shadowTex,
-    sunTex, skyGradTex, updateSkyGrad, moonTex, updateMoon, streakTex,
-    stars, STAR_CX, STAR_CY, fogTexA, fogTexB, overcastTex,
-    rainTex, splashTex, snowTex, boltTex, updateBolt,
+    leafTex, flowerTex, flowerCenterTex, seedTex, moteTex, starPointTex, starGlintTex, moonHaloTex,
+    buildChristmasTextures, buildHalloweenTextures,
+    birdTex, butterflyTex, seedPuffTex, milkyWayTex, getRainbowTex, lanternTex, lanternGlowTex, shadowTex,
+    sunHaloTex, sunDiskTex, skyGradTex, updateSkyGrad, moonTex, updateMoon, streakTex,
+    starsBuf, STAR_COUNT, STAR_CX, STAR_CY, fogTexA, fogTexB, overcastTex,
+    rainTex, splashTex, snowTex, getBoltTex,
     rainDrops, splashes, snowFlakes, bats, butterflies, dandelionSeeds, flies,
+    coreTextures, coreBuffers, getStats,
   } = core;
 
   const sceneTextures: GPUTexture[] = [];
   const sceneBuffers: GPUBuffer[] = [];
-  const texCache = new WeakMap<HTMLCanvasElement, Tex>();
-  function uploadCanvas(c: HTMLCanvasElement): Tex {
-    const hit = texCache.get(c);
-    if (hit) return hit;
+  let sceneTexBytes = 0;
+  let sceneBufBytes = 0;
+  let atlasPageCount = 0;
+  let atlasBytes = 0;
+
+  function uploadSceneCanvas(c: HTMLCanvasElement, release = true): Tex {
     const w = Math.max(1, c.width), h = Math.max(1, c.height);
     const tex = device.createTexture({size: [w, h], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT});
     sceneTextures.push(tex);
+    sceneTexBytes += w * h * 4;
     device.queue.copyExternalImageToTexture({source: c}, {texture: tex}, [w, h]);
+    if (release) releaseCanvas(c);
     const view = tex.createView();
     const bg = device.createBindGroup({layout: bglTex, entries: [{binding: 0, resource: sampler}, {binding: 1, resource: view}]});
-    const t: Tex = {tex, view, bg, w, h};
-    texCache.set(c, t);
-    return t;
+    return {tex, view, bg, w, h};
   }
 
   function makeCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
@@ -1997,91 +2070,44 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
   }
 
   type Region = {tex: Tex; u0: number; v0: number; su: number; sv: number; w: number; h: number};
-  const regionCache = new WeakMap<HTMLCanvasElement, Region>();
-  const ATLAS_SIZE = 2048, ATLAS_PAD = 2;
-  type AtlasPage = {c: HTMLCanvasElement; g: CanvasRenderingContext2D; tex: Tex; x: number; y: number; rowH: number};
-  const atlasPages: AtlasPage[] = [];
-  function newAtlasPage(): AtlasPage {
-    const [c, g] = makeCanvas(ATLAS_SIZE, ATLAS_SIZE);
-    const tex = device.createTexture({size: [ATLAS_SIZE, ATLAS_SIZE], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT});
-    sceneTextures.push(tex);
-    const view = tex.createView();
-    const bg = device.createBindGroup({layout: bglTex, entries: [{binding: 0, resource: sampler}, {binding: 1, resource: view}]});
-    const page: AtlasPage = {c, g, tex: {tex, view, bg, w: ATLAS_SIZE, h: ATLAS_SIZE}, x: ATLAS_PAD, y: ATLAS_PAD, rowH: 0};
-    atlasPages.push(page);
-    return page;
-  }
-  function packRegion(c: HTMLCanvasElement): Region {
-    const hit = regionCache.get(c);
-    if (hit) return hit;
-    const w = Math.max(1, c.width), h = Math.max(1, c.height);
-    if (w > 1024 || h > 1024) {
-      const tex = uploadCanvas(c);
-      const reg: Region = {tex, u0: 0, v0: 0, su: 1, sv: 1, w, h};
-      regionCache.set(c, reg);
-      return reg;
-    }
-    let page = atlasPages[atlasPages.length - 1] ?? newAtlasPage();
-    if (page.x + w + ATLAS_PAD > ATLAS_SIZE) {
-      page.x = ATLAS_PAD;
-      page.y += page.rowH + ATLAS_PAD;
-      page.rowH = 0;
-    }
-    if (page.y + h + ATLAS_PAD > ATLAS_SIZE) {
-      page = newAtlasPage();
-    }
-    page.g.drawImage(c, page.x, page.y);
-    const reg: Region = {
-      tex: page.tex,
-      u0: page.x / ATLAS_SIZE,
-      v0: page.y / ATLAS_SIZE,
-      su: w / ATLAS_SIZE,
-      sv: h / ATLAS_SIZE,
-      w,
-      h,
-    };
-    page.x += w + ATLAS_PAD;
-    if (h > page.rowH) page.rowH = h;
-    regionCache.set(c, reg);
-    return reg;
-  }
-  function flushAtlas() {
-    for (const p of atlasPages) {
-      device.queue.copyExternalImageToTexture({source: p.c}, {texture: p.tex.tex}, [ATLAS_SIZE, ATLAS_SIZE]);
-      p.c.width = 0; p.c.height = 0;
-    }
-  }
+  const season: Season = Scene.season;
+  const pumpkins: Pumpkin[] = Scene.pumpkins ?? [];
+  const halloweenTex = season === 'halloween' ? buildHalloweenTextures((c) => uploadSceneCanvas(c, true)) : null;
+  const christmasTex = season === 'christmas' ? buildChristmasTextures((c) => uploadSceneCanvas(c, true)) : null;
 
-  const EXTRA = new Map<any, {reg: Region; ax: number; ay: number}>();
-  function bakeExtra(T: any) {
-    if (!T.extra) return;
-    const CW = 520, CH = 280, ax = CW / 2, ay = CH * 0.7;
-    const [c, g] = makeCanvas(CW, CH);
-    g.translate(ax, ay - T.base);
-    T.extra(g, 0);
-    EXTRA.set(T, {reg: packRegion(c), ax, ay});
-  }
+  const skyBareW: number = Scene.skyBareW ?? Scene.skyBare.width;
+  const skyBareH: number = Scene.skyBareH ?? Scene.skyBare.height;
+  const cloudsW: number = Scene.cloudsW ?? Scene.clouds.width;
+  const cloudsH: number = Scene.cloudsH ?? Scene.clouds.height;
+  const cirrusW: number = Scene.cirrusW ?? Scene.cirrus?.width ?? W;
+  const cirrusH: number = Scene.cirrusH ?? Scene.cirrus?.height ?? HOR;
+  const hillsY: number = Scene.hillsY ?? 0;
+  const ridgeY: number = Scene.ridgeY ?? 0;
+  const ridgeBackY: number = Scene.ridgeBackY ?? 0;
+  const groundY: number = Scene.groundY ?? 0;
+  const raysW: number = Scene.raysW ?? Scene.rays[0].width;
+  const raysH: number = Scene.raysH ?? Scene.rays[0].height;
 
-  const skyBareT = uploadCanvas(Scene.skyBare);
-  const cloudsT = uploadCanvas(Scene.clouds);
-  const cirrusT = Scene.cirrus ? uploadCanvas(Scene.cirrus) : null;
-  const hillsT = uploadCanvas(Scene.hills);
-  const ridge0T = uploadCanvas(Scene.ridge[0]);
-  const ridge1T = uploadCanvas(Scene.ridge[1]);
-  const ridgeBackT = uploadCanvas(Scene.ridgeBack);
-  const groundT = uploadCanvas(Scene.ground);
-  const rays0T = uploadCanvas(Scene.rays[0]);
-  const rays1T = uploadCanvas(Scene.rays[1]);
-  const shadowT = uploadCanvas(Scene.tsh);
+  if (Scene.sky && Scene.sky !== Scene.skyBare) releaseCanvas(Scene.sky);
+  const skyBareT = uploadSceneCanvas(Scene.skyBare, true);
+  const cloudsT = uploadSceneCanvas(Scene.clouds, true);
+  const cirrusT = Scene.cirrus ? uploadSceneCanvas(Scene.cirrus, true) : null;
+  const hillsT = uploadSceneCanvas(Scene.hills, true);
+  const ridge0T = uploadSceneCanvas(Scene.ridge[0], true);
+  const ridge1T = uploadSceneCanvas(Scene.ridge[1], true);
+  const ridgeBackT = uploadSceneCanvas(Scene.ridgeBack, true);
+  const groundT = uploadSceneCanvas(Scene.ground, true);
+  const rays0T = uploadSceneCanvas(Scene.rays[0], true);
+  const rays1T = uploadSceneCanvas(Scene.rays[1], true);
+  const shadowT = uploadSceneCanvas(Scene.tsh, true);
 
   // Register unique tree LookGpus (up to 4) for shader-side brightness/saturate/haze
   const lookSlots: {bright: number; sat: number; hz: number; hzCol: [number, number, number]}[] = [
     {bright: 1, sat: 1, hz: 0, hzCol: [0, 0, 0]},
   ];
   const lookKeyMap = new Map<string, number>();
-  const treeLookIdx = new Map<any, number>();
-  function registerLook(T: any) {
-    if (!T.look) { treeLookIdx.set(T, 0); return; }
+  function registerLook(T: any): number {
+    if (!T.look) return 0;
     const l = T.look;
     const key = `${l.bright}|${l.sat}|${l.hz}|${l.hzCol[0]},${l.hzCol[1]},${l.hzCol[2]}`;
     let slot = lookKeyMap.get(key);
@@ -2092,35 +2118,231 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
         lookKeyMap.set(key, slot);
       }
     }
-    treeLookIdx.set(T, slot);
+    return slot;
   }
 
-  const flatRegions = new Map<any, Region>();
-  const pieceRegions = new Map<any, Region>();
-  const layers = [Scene.L4, Scene.MD, Scene.L23, Scene.L2, Scene.L1];
-  for (const L of layers) for (const T of L.trees) {
-    registerLook(T);
-    if (T.flat) flatRegions.set(T, packRegion(T.flat));
-    else for (const P of T.pieces) pieceRegions.set(P, packRegion(P.c));
-    bakeExtra(T);
+  // Bake tree extra props (roots) and collect all unique tree/flat/extra canvases for two-pass FFDH atlas packing
+  const extraRaw = new Map<any, {c: HTMLCanvasElement; ax: number; ay: number}>();
+  const packSet = new Set<HTMLCanvasElement>();
+  const packList: HTMLCanvasElement[] = [];
+  const addPack = (c: HTMLCanvasElement | undefined) => {
+    if (!c || c.width <= 0 || c.height <= 0 || packSet.has(c)) return;
+    packSet.add(c);
+    packList.push(c);
+  };
+  const srcLayers = [Scene.L4, Scene.MD, Scene.L23, Scene.L2, Scene.L1];
+  for (const L of srcLayers) {
+    for (const T of L.trees) {
+      if (T.flat) addPack(T.flat);
+      else for (const P of T.pieces) addPack(P.c);
+      if (T.extra) {
+        const CW = 520, CH = 280, ax = CW / 2, ay = CH * 0.7;
+        const [c, g] = makeCanvas(CW, CH);
+        g.translate(ax, ay - T.base);
+        T.extra(g, 0);
+        const cropped = cropCanvasAlpha(c, 2);
+        if (cropped) {
+          extraRaw.set(T, {c: cropped.c, ax: ax - cropped.dx, ay: ay - cropped.dy});
+          addPack(cropped.c);
+        }
+      }
+    }
   }
-  flushAtlas();
+
+  const regionMap = new Map<HTMLCanvasElement, Region>();
+  {
+    const ATLAS_MAX = 2048, PAD = 2;
+    const packable: HTMLCanvasElement[] = [];
+    for (const c of packList) {
+      if (c.width > ATLAS_MAX - PAD * 2 || c.height > ATLAS_MAX - PAD * 2) {
+        const tex = uploadSceneCanvas(c, true);
+        regionMap.set(c, {tex, u0: 0, v0: 0, su: 1, sv: 1, w: tex.w, h: tex.h});
+      } else {
+        packable.push(c);
+      }
+    }
+    packable.sort((a, b) => (b.height - a.height) || (b.width - a.width));
+
+    type Shelf = {y: number; h: number; x: number};
+    type VPage = {shelves: Shelf[]; items: {c: HTMLCanvasElement; x: number; y: number; w: number; h: number}[]; usedW: number; usedH: number};
+    const pages: VPage[] = [];
+    for (const c of packable) {
+      const w = c.width, h = c.height;
+      let placed = false;
+      for (const page of pages) {
+        for (const sh of page.shelves) {
+          if (sh.h >= h && sh.x + w + PAD <= ATLAS_MAX) {
+            page.items.push({c, x: sh.x, y: sh.y, w, h});
+            sh.x += w + PAD;
+            if (sh.x > page.usedW) page.usedW = sh.x;
+            placed = true;
+            break;
+          }
+        }
+        if (placed) break;
+        const ny = page.usedH;
+        if (ny + h + PAD <= ATLAS_MAX) {
+          const sh: Shelf = {y: ny, h, x: PAD + w + PAD};
+          page.shelves.push(sh);
+          page.items.push({c, x: PAD, y: ny, w, h});
+          if (sh.x > page.usedW) page.usedW = sh.x;
+          page.usedH = ny + h + PAD;
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) {
+        const sh: Shelf = {y: PAD, h, x: PAD + w + PAD};
+        pages.push({
+          shelves: [sh],
+          items: [{c, x: PAD, y: PAD, w, h}],
+          usedW: sh.x,
+          usedH: PAD + h + PAD,
+        });
+      }
+    }
+
+    if (pages.length > 0) {
+      const [scratchCanvas, sg] = makeCanvas(1, 1);
+      for (const vp of pages) {
+        const pageW = Math.max(4, Math.min(ATLAS_MAX, Math.ceil(vp.usedW / 4) * 4));
+        const pageH = Math.max(4, Math.min(ATLAS_MAX, Math.ceil(vp.usedH / 4) * 4));
+        scratchCanvas.width = pageW;
+        scratchCanvas.height = pageH;
+        const tex = device.createTexture({size: [pageW, pageH], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT});
+        sceneTextures.push(tex);
+        const bytes = pageW * pageH * 4;
+        sceneTexBytes += bytes;
+        atlasBytes += bytes;
+        atlasPageCount++;
+        const view = tex.createView();
+        const bg = device.createBindGroup({layout: bglTex, entries: [{binding: 0, resource: sampler}, {binding: 1, resource: view}]});
+        const texObj: Tex = {tex, view, bg, w: pageW, h: pageH};
+        for (const it of vp.items) {
+          sg.drawImage(it.c, it.x, it.y);
+          regionMap.set(it.c, {
+            tex: texObj,
+            u0: it.x / pageW,
+            v0: it.y / pageH,
+            su: it.w / pageW,
+            sv: it.h / pageH,
+            w: it.w,
+            h: it.h,
+          });
+          releaseCanvas(it.c);
+        }
+        device.queue.copyExternalImageToTexture({source: scratchCanvas}, {texture: tex}, [pageW, pageH]);
+      }
+      releaseCanvas(scratchCanvas);
+    }
+  }
+
+  type GpuPiece = {
+    kind: 'wood' | 'cluster';
+    reg: Region;
+    pad: number; x: number; y: number; px: number; py: number; ph: number; rim: number;
+    cells?: Uint16Array | Int32Array; rows?: number; cols?: number;
+  };
+  type GpuLight = {u: number; v: number; piece?: GpuPiece; col: [number, number, number]; s: number; ph: number; freq: number};
+  type GpuStar = {u: number; v: number; piece?: GpuPiece; s: number; ph: number};
+  type GpuTree = {
+    cls: WClass; x: number; base: number; par: number; s: number; sc: number; m: number;
+    top: number; ccx: number; ccy: number; cr: number; ry: number; ph: number; lean: number;
+    amp: number; rows: number; cols: number; strips: number;
+    lookIdx: number;
+    flatReg?: Region; flatOx: number; flatOy: number; flatPad: number;
+    pieces: GpuPiece[];
+    extra?: {reg: Region; ax: number; ay: number};
+    lights?: GpuLight[];
+    stars?: GpuStar[];
+  };
+
+  const treeMap = new Map<any, GpuTree>();
+  const pieceMap = new Map<any, GpuPiece>();
+  const convertLayer = (L: {trees: any[]}): GpuTree[] => L.trees.map((T) => {
+    const pieces: GpuPiece[] = T.flat ? [] : T.pieces.map((P: any) => {
+      const gp: GpuPiece = {
+        kind: P.kind,
+        reg: regionMap.get(P.c)!,
+        pad: P.pad, x: P.x, y: P.y, px: P.px, py: P.py, ph: P.ph, rim: P.rim,
+        cells: P.cells, rows: P.rows, cols: P.cols,
+      };
+      pieceMap.set(P, gp);
+      return gp;
+    });
+    const exRaw = extraRaw.get(T);
+    const gt: GpuTree = {
+      cls: T.cls, x: T.x, base: T.base, par: T.par, s: T.s, sc: T.sc, m: T.m,
+      top: T.top, ccx: T.ccx, ccy: T.ccy, cr: T.cr, ry: T.ry, ph: T.ph, lean: T.lean,
+      amp: T.amp, rows: T.rows, cols: T.cols, strips: T.strips,
+      lookIdx: registerLook(T),
+      flatReg: T.flat ? regionMap.get(T.flat) : undefined,
+      flatOx: T.flatOx ?? 0,
+      flatOy: T.flatOy ?? 0,
+      flatPad: T.flatPad ?? (T.flat ? (T.flat.width - 720 * T.s) / 2 : 0),
+      pieces,
+      extra: exRaw ? {reg: regionMap.get(exRaw.c)!, ax: exRaw.ax, ay: exRaw.ay} : undefined,
+    };
+    treeMap.set(T, gt);
+    return gt;
+  });
+
+  const L4Trees = convertLayer(Scene.L4);
+  const MDTrees = convertLayer(Scene.MD);
+  const L23Trees = convertLayer(Scene.L23);
+  const L2Trees = convertLayer(Scene.L2);
+  const L1Trees = convertLayer(Scene.L1);
+
+  for (const L of (Scene.christmasLights ?? []) as ChristmasLight[]) {
+    const gt = treeMap.get(L.T);
+    if (!gt) continue;
+    (gt.lights ??= []).push({u: L.u, v: L.v, piece: L.piece ? pieceMap.get(L.piece) : undefined, col: L.col, s: L.s, ph: L.ph, freq: L.freq});
+  }
+  for (const S of (Scene.christmasStars ?? []) as ChristmasStar[]) {
+    const gt = treeMap.get(S.T);
+    if (!gt) continue;
+    (gt.stars ??= []).push({u: S.u, v: S.v, piece: S.piece ? pieceMap.get(S.piece) : undefined, s: S.s, ph: S.ph});
+  }
+
+  type GpuLeaf = {T: GpuTree; u: number; v: number; tr: number; r: number; g: number; b: number; s: number; fr: number; ph: number; vx: number; vy: number};
+  const gpuLeaves: GpuLeaf[] = ((Scene.leaves ?? []) as any[]).map((L) => {
+    const col = parseColor(L.col);
+    return {
+      T: treeMap.get(L.T)!,
+      u: L.u, v: L.v, tr: L.tr,
+      r: col[0], g: col[1], b: col[2],
+      s: L.s, fr: L.fr, ph: L.ph, vx: L.vx, vy: L.vy,
+    };
+  });
 
   function buildGrass(B: any[]): GrassLayer {
-    const F = new Float32Array(B.length * 22);
+    const byteSize = Math.max(16, B.length * 52);
+    const bufData = new ArrayBuffer(byteSize);
+    const F = new Float32Array(bufData);
+    const U = new Uint8Array(bufData);
     for (let i = 0; i < B.length; i++) {
-      const b = B[i], o = i * 22;
+      const b = B[i], o = i * 13, bo = i * 52 + 40;
       const c0 = b.c0Rgb ?? parseColor(b.c0), c1 = b.c1Rgb ?? parseColor(b.c1);
       F[o] = b.x; F[o + 1] = b.y;
       F[o + 2] = b.h; F[o + 3] = b.w; F[o + 4] = b.lean; F[o + 5] = b.flex;
       F[o + 6] = b.kind; F[o + 7] = b.ph; F[o + 8] = b.par; F[o + 9] = 0;
-      F[o + 10] = c0[0]; F[o + 11] = c0[1]; F[o + 12] = c0[2]; F[o + 13] = 1;
-      F[o + 14] = c1[0]; F[o + 15] = c1[1]; F[o + 16] = c1[2]; F[o + 17] = 1;
-      F[o + 18] = b.t1[0] / 255; F[o + 19] = b.t1[1] / 255; F[o + 20] = b.t1[2] / 255; F[o + 21] = 1;
+      U[bo] = clamp(Math.round(c0[0] * 255), 0, 255);
+      U[bo + 1] = clamp(Math.round(c0[1] * 255), 0, 255);
+      U[bo + 2] = clamp(Math.round(c0[2] * 255), 0, 255);
+      U[bo + 3] = 255;
+      U[bo + 4] = clamp(Math.round(c1[0] * 255), 0, 255);
+      U[bo + 5] = clamp(Math.round(c1[1] * 255), 0, 255);
+      U[bo + 6] = clamp(Math.round(c1[2] * 255), 0, 255);
+      U[bo + 7] = 255;
+      U[bo + 8] = clamp(Math.round(b.t1[0]), 0, 255);
+      U[bo + 9] = clamp(Math.round(b.t1[1]), 0, 255);
+      U[bo + 10] = clamp(Math.round(b.t1[2]), 0, 255);
+      U[bo + 11] = 255;
     }
-    const buf = device.createBuffer({size: Math.max(16, F.byteLength), usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST});
+    const buf = device.createBuffer({size: byteSize, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST});
     sceneBuffers.push(buf);
-    device.queue.writeBuffer(buf, 0, F);
+    sceneBufBytes += byteSize;
+    device.queue.writeBuffer(buf, 0, bufData);
     return {buf, count: B.length};
   }
 
@@ -2150,6 +2372,15 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
     tuftC: flowersOf(Scene.tuftC), mid: flowersOf(Scene.mid), midFront: flowersOf(Scene.midFront), frontA: flowersOf(Scene.frontA),
     frontB: flowersOf(Scene.frontB), fg: flowersOf(Scene.fg),
   };
+
+  // Release all large JS arrays and canvas references on Scene immediately so V8 GC can reclaim them
+  Scene.back = Scene.tuftA = Scene.tuftB = Scene.tuftC = Scene.mid = Scene.midFront = Scene.frontA = Scene.frontB = Scene.fg = [];
+  Scene.L4 = Scene.MD = Scene.L23 = Scene.L2 = Scene.L1 = {trees: []};
+  Scene.leaves = [];
+  Scene.christmasLights = [];
+  Scene.christmasStars = [];
+  Scene.pumpkins = [];
+  Scene = null;
 
   function computeCenterColor(petal: RGB01, hz: number, hzc: RGB01): RGBA {
     const base: RGB01 = [0.878, 0.541, 0.173];
@@ -2193,24 +2424,8 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
   }
   applyFlowerColors({mode: 'auto', color1: [0.957, 0.784, 0.290], color2: [0.965, 0.953, 0.918], color3: [0.945, 0.541, 0.690]});
 
-  const leafColors: RGBA[] = ((Scene.leaves ?? []) as any[]).map((L) => parseColor(L.col));
-
-  const lightsByTree = new Map<any, ChristmasLight[]>();
-  for (const L of (Scene.christmasLights ?? []) as ChristmasLight[]) {
-    let arr = lightsByTree.get(L.T);
-    if (!arr) { arr = []; lightsByTree.set(L.T, arr); }
-    arr.push(L);
-  }
-  const starsByTree = new Map<any, ChristmasStar[]>();
-  for (const S of (Scene.christmasStars ?? []) as ChristmasStar[]) {
-    let arr = starsByTree.get(S.T);
-    if (!arr) { arr = []; starsByTree.set(S.T, arr); }
-    arr.push(S);
-  }
-
-  const MAX_INST = 200000;
-  const instBuf = device.createBuffer({size: MAX_INST * 64, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST});
-  sceneBuffers.push(instBuf);
+  let instBufCap = 4096;
+  let instBuf = device.createBuffer({size: instBufCap * 64, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST});
 
   const globalsData = new Float32Array(80);
   for (let li = 0; li < lookSlots.length; li++) {
@@ -2247,78 +2462,152 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
     device.queue.writeBuffer(globalsBuf, 0, globalsData);
   }
 
-  const B = new Batcher(MAX_INST);
-  function spriteCmd(cmds: Cmd[], tex: Tex, first: number, add: boolean) {
+  const B = new Batcher(4096);
+  const cmdPool: Cmd[] = [];
+  let cmdLen = 0;
+  function spriteCmd(tex: Tex, first: number, add: boolean) {
     const count = B.n - first;
     if (count <= 0) return;
-    const prev = cmds[cmds.length - 1];
-    if (prev && prev.type === 'sprite' && prev.tex === tex && prev.add === add && prev.first + prev.count === first) {
-      prev.count += count;
+    if (cmdLen > 0) {
+      const prev = cmdPool[cmdLen - 1];
+      if (prev.type === 'sprite' && prev.tex === tex && prev.add === add && prev.first + prev.count === first) {
+        prev.count += count;
+        return;
+      }
+    }
+    if (cmdLen < cmdPool.length) {
+      const slot = cmdPool[cmdLen++] as any;
+      slot.type = 'sprite'; slot.tex = tex; slot.first = first; slot.count = count; slot.add = add; slot.layer = undefined;
     } else {
-      cmds.push({type: 'sprite', tex, first, count, add});
+      cmdPool.push({type: 'sprite', tex, first, count, add});
+      cmdLen++;
+    }
+  }
+  function grassCmd(layer: GrassLayer) {
+    if (cmdLen < cmdPool.length) {
+      const slot = cmdPool[cmdLen++] as any;
+      slot.type = 'grass'; slot.layer = layer; slot.tex = undefined;
+    } else {
+      cmdPool.push({type: 'grass', layer});
+      cmdLen++;
     }
   }
 
-  function emitContactShadow(cmds: Cmd[], T: any, x: number) {
-    if (T.flat) {
+  function emitContactShadow(T: GpuTree, x: number) {
+    if (T.flatReg) {
       const R = T.cr * 0.95 * T.m;
       const first = B.n;
       B.pushPivot(x, T.base, 1, 0, -R, -R * 0.22, R * 2, R * 0.44, 0, 0, 1, 1, 1, 1, 1, 0.4);
-      spriteCmd(cmds, shadowT, first, false);
+      spriteCmd(shadowT, first, false);
     }
   }
 
-  function emitTree(cmds: Cmd[], T: any, t: number, p: number, windBoost = 0, windScale = 1, tod?: TOD) {
+  let dispX = 0, dispY = 0;
+  function calcDisp(T: GpuTree, R: (typeof WRESP)[WClass], hgt: number, lean: number, bob: number, trail: number, t: number, u: number, v: number) {
+    const f = Math.max(0, Math.min(1.15, (TB.y - v) / hgt)), fb = Math.max(0, (f - R.from) / (1 - R.from));
+    let dx = lean * Math.pow(fb, R.exp), dy = 0;
+    const axis = TB.x + (T.ccx - TB.x) * Math.min(1, f * 1.3);
+    const rr = (u - axis) / T.cr, a = Math.pow(Math.min(1.3, Math.abs(rr)), 1.6) * Math.min(1, f * 1.8);
+    if (a > 0.002) {
+      const side = rr > 0 ? 1 : -1;
+      dy += a * T.cr * 0.028 * (bob * Math.sin(t * 1.35 * R.fq + side * 1.7 + T.ph + v * 0.004) + 0.35 * trail * side);
+      dx += a * T.cr * 0.03 * trail * (rr > 0 ? 1 : 0.6) + a * T.cr * 0.008 * bob * Math.sin(t * 1.1 * R.fq + T.ph * 2 + side);
+    }
+    dispX = dx;
+    dispY = dy;
+  }
+
+  let cmPh = 0, cmGc = 0, cmTh = 0, cmCs = 1, cmSn = 0, cmPivX = 0, cmPivY = 0;
+  function calcClusterMotion(T: GpuTree, R: (typeof WRESP)[WClass], P: GpuPiece, x: number, hgt: number, lean: number, bob: number, trail: number, ws: number, cK: number, windBoost: number, t: number) {
+    const m = T.m;
+    const sxPx = x + (P.px - TB.x) * m;
+    cmPh = P.ph * 6.283 + T.ph;
+    const baseG = R.slow ? windLag(sxPx, t, R.lagA, R.lagD) * 0.85 : wind(sxPx, t);
+    cmGc = Math.max(0, baseG * ws + 0.12 * windBoost);
+    calcDisp(T, R, hgt, lean, bob, trail, t, P.px, P.py);
+    const cyU = P.y + (P.reg.h - 2 * P.pad) / T.s * 0.5;
+    const up = cyU < P.py ? 1 : -1;
+    const fq = (1.05 + 0.75 * P.ph) * R.fq;
+    const set = up * 0.06 * cmGc * R.limb;
+    const sway = (0.022 * (0.35 + 0.65 * cK) + 0.045 * cmGc) * (Math.sin(t * fq + cmPh) + 0.45 * Math.sin(t * fq * 2.2 + cmPh * 1.7));
+    const flut = (0.008 + 0.024 * P.rim) * (0.4 * cK + cmGc) * noise1(t * (2.6 + 1.4 * P.ph) + cmPh * 13);
+    cmTh = (set + sway + flut) * WMASK.leaf;
+    cmCs = Math.cos(cmTh);
+    cmSn = Math.sin(cmTh);
+    cmPivX = sxPx + dispX * m;
+    cmPivY = T.base + (P.py - TB.y) * m + dispY * m;
+  }
+
+  let ptX = 0, ptY = 0, ptTh = 0;
+  function calcPointOnTree(T: GpuTree, R: (typeof WRESP)[WClass], x: number, hgt: number, lean: number, bob: number, trail: number, ws: number, cK: number, windBoost: number, t: number, u: number, v: number, piece?: GpuPiece) {
+    const m = T.m, sc = T.sc;
+    if (!piece || piece.kind !== 'cluster') {
+      calcDisp(T, R, hgt, lean, bob, trail, t, u, v);
+      ptX = x + (u - TB.x) * m + dispX * m;
+      ptY = T.base + (v - TB.y) * m + dispY * m;
+      ptTh = 0;
+      return;
+    }
+    const P = piece, reg = P.reg;
+    calcClusterMotion(T, R, P, x, hgt, lean, bob, trail, ws, cK, windBoost, t);
+    const n = Math.max(1, Math.min(T.strips, Math.round(reg.h * sc / 7)));
+    let dxu = 0, dyu = 0;
+    if (n > 1) {
+      const sh = reg.h / n;
+      const kk = clamp(Math.floor(((v - P.y) * T.s + P.pad) / sh), 0, n - 1);
+      const vs = P.y + (kk * sh + sh / 2 - P.pad) / T.s, dd = Math.abs(vs - P.py) / 60;
+      const cloth = R.cloth * (0.45 * cK + 0.75 * cmGc) * 1.3 * WMASK.cloth;
+      const curl = R.limb * 2.4 * Math.max(0, cmGc - 0.15) * WMASK.cloth;
+      dxu = cloth * Math.sin(t * 2.3 * R.fq - vs * 0.06 + cmPh) * Math.min(1, 0.3 + dd) + curl * Math.pow(Math.min(1.6, dd), 1.3);
+      dyu = cloth * 0.3 * Math.cos(t * 2.0 * R.fq - vs * 0.05 + cmPh * 1.3) * Math.min(1, dd);
+    }
+    const lx = (u - P.px + dxu) * m, ly = (v - P.py + dyu) * m;
+    ptX = cmPivX + cmCs * lx - cmSn * ly;
+    ptY = cmPivY + cmSn * lx + cmCs * ly;
+    ptTh = cmTh;
+  }
+
+  function emitTree(T: GpuTree, t: number, p: number, windBoost = 0, windScale = 1, tod?: TOD) {
     const m = T.m, sc = T.sc;
     const x = T.x - PAN * T.par * p;
     if (x < -800 || x > W + 800) return;
     const ws = Math.max(0.15, windScale), cK = Math.min(1, ws);
     const R = WRESP[T.cls];
-    const G = Math.max(0, 0.22 * cK + (wind(x, t) - 0.22) * ws + 0.12 * windBoost);
+    const Gv = Math.max(0, 0.22 * cK + (wind(x, t) - 0.22) * ws + 0.12 * windBoost);
     const Gs = 0.22 + (windLag(x, t, R.lagA, R.lagD) - 0.22) * ws + 0.16 * windBoost;
     const hgt = TB.y - T.top;
     const lean = (T.lean * hgt + T.amp * R.amp * (Gs - 0.22) + 2.2 * R.amp * cK * noise1(t * 0.4 * R.fq + T.ph)) * WMASK.lean;
-    const bob = (0.45 * (0.35 + 0.65 * cK) + 0.55 * G) * Math.min(1.4, R.limb) * WMASK.limb;
+    const bob = (0.45 * (0.35 + 0.65 * cK) + 0.55 * Gv) * Math.min(1.4, R.limb) * WMASK.limb;
     const trail = R.limb * (Gs - 0.18) * (0.35 + 0.65 * cK) * WMASK.limb;
-    const disp = (u: number, v: number): [number, number] => {
-      const f = Math.max(0, Math.min(1.15, (TB.y - v) / hgt)), fb = Math.max(0, (f - R.from) / (1 - R.from));
-      let dx = lean * Math.pow(fb, R.exp), dy = 0;
-      const axis = TB.x + (T.ccx - TB.x) * Math.min(1, f * 1.3);
-      const rr = (u - axis) / T.cr, a = Math.pow(Math.min(1.3, Math.abs(rr)), 1.6) * Math.min(1, f * 1.8);
-      if (a > 0.002) {
-        const side = rr > 0 ? 1 : -1;
-        dy += a * T.cr * 0.028 * (bob * Math.sin(t * 1.35 * R.fq + side * 1.7 + T.ph + v * 0.004) + 0.35 * trail * side);
-        dx += a * T.cr * 0.03 * trail * (rr > 0 ? 1 : 0.6) + a * T.cr * 0.008 * bob * Math.sin(t * 1.1 * R.fq + T.ph * 2 + side);
-      }
-      return [dx, dy];
-    };
-    const sx = (u: number) => x + (u - TB.x) * m;
-    const sy = (v: number) => T.base + (v - TB.y) * m;
 
-    emitContactShadow(cmds, T, x);
+    emitContactShadow(T, x);
 
-    if (T.flat) {
-      const c = T.flat, k = T.s, st0 = T.sc, top = T.top - 40, wpx = T.cr * 2 * T.m;
+    if (T.flatReg) {
+      const reg = T.flatReg, k = T.s, st0 = T.sc, top = T.top - 40, wpx = T.cr * 2 * T.m;
+      const ox = T.flatOx, oy = T.flatOy, pad = T.flatPad;
       const Gc = Math.max(0, 0.22 * cK + (wind(x, t) - 0.22) * ws + 0.12 * windBoost);
       const Gsl = 0.22 + (windLag(x, t, 0.2, 0.5) - 0.22) * ws + 0.16 * windBoost;
       const leanC = wpx * 0.035 * (Gsl - 0.22), wave = wpx * 0.012 * (0.35 * cK + Gc);
-      const pad = (c.width - 720 * k) / 2;
-      const y0 = Math.floor(top * k), y1 = Math.ceil(1070 * k);
+      const y0 = Math.max(0, Math.floor((top - oy) * k));
+      const y1 = Math.min(Math.ceil((1070 - oy) * k), reg.h - pad * 2);
       const st = Math.max(2, Math.round((T.par <= 0.2 ? 12 : 3) / st0));
-      const reg = flatRegions.get(T) ?? packRegion(c), first = B.n;
-      B.look = treeLookIdx.get(T) ?? 0;
+      const first = B.n;
+      B.look = T.lookIdx;
+      const baseDstX = x + ((ox - TB.x) * k - pad) * st0;
       for (let syy = y0; syy < y1; syy += st) {
-        const v = (syy + st / 2) / k, f = Math.max(0, Math.min(1, (1066 - v) / (1066 - top)));
+        const v = oy + (syy + st / 2) / k, f = Math.max(0, Math.min(1, (1066 - v) / (1066 - top)));
         const dx = leanC * Math.pow(f, 1.4) + wave * f * Math.sin(t * 1.9 - f * 2.6 + T.ph) + wave * 0.4 * f * Math.sin(t * 3.1 - f * 4 + T.ph * 2);
         const dy = -wave * 0.25 * f * f * Math.max(0, Math.sin(t * 1.9 - f * 2.6 + T.ph));
-        const dstx = x - (TB.x * k + pad) * st0 + dx;
-        const dsty = T.base + (syy - TB.y * k) * st0 + dy;
-        const rv0 = (syy + pad) / reg.h, rv1 = Math.min(1, (syy + pad + st + 1) / reg.h);
-        B.pushRect(dstx, dsty, reg.w * st0, (st + 1) * st0, reg.u0, reg.v0 + rv0 * reg.sv, reg.u0 + reg.su, reg.v0 + rv1 * reg.sv, 1, 1, 1, 1);
+        const dstx = baseDstX + dx;
+        const dsty = T.base + (syy - (TB.y - oy) * k) * st0 + dy;
+        const sh = Math.min(st + 1, reg.h - (syy + pad));
+        if (sh <= 0) continue;
+        const rv0 = (syy + pad) / reg.h, rv1 = (syy + pad + sh) / reg.h;
+        B.pushRect(dstx, dsty, reg.w * st0, sh * st0, reg.u0, reg.v0 + rv0 * reg.sv, reg.u0 + reg.su, reg.v0 + rv1 * reg.sv, 1, 1, 1, 1);
       }
-      spriteCmd(cmds, reg.tex, first, false);
+      spriteCmd(reg.tex, first, false);
       B.look = 0;
-      const shLights = lightsByTree.get(T);
+      const shLights = T.lights;
       if (shLights && tod) {
         B.em = 1;
         const nightK = 1 - tod.day * 0.72, fl = B.n;
@@ -2326,166 +2615,127 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
           const f = clamp((1066 - L.v) / (1066 - top));
           const dx = leanC * Math.pow(f, 1.4) + wave * f * Math.sin(t * 1.9 - f * 2.6 + T.ph) + wave * 0.4 * f * Math.sin(t * 3.1 - f * 4 + T.ph * 2);
           const dy = -wave * 0.25 * f * f * Math.max(0, Math.sin(t * 1.9 - f * 2.6 + T.ph));
-          const lx = sx(L.u) + dx, ly = sy(L.v) + dy;
+          const lx = x + (L.u - TB.x) * m + dx, ly = T.base + (L.v - TB.y) * m + dy;
           const tw = 0.72 + 0.28 * Math.sin(t * L.freq + L.ph);
           const hs = (15 + 16 * nightK) * L.s * m, cs = (4.5 + 2.8 * nightK) * L.s * m;
           B.pushRot(lx, ly, 0, hs, hs, 0, 0, 1, 1, L.col[0], L.col[1], L.col[2], tw * (0.14 + 0.34 * nightK));
           B.pushRot(lx, ly, 0, cs, cs, 0, 0, 1, 1, L.col[0], L.col[1], L.col[2], tw * (0.68 + 0.32 * nightK));
         }
-        spriteCmd(cmds, moteTex, fl, true);
+        spriteCmd(moteTex, fl, true);
         B.em = 0;
       }
       return;
     }
 
-    const clusterMotion = (P: any, reg: {w: number; h: number}) => {
-      const cPh = P.ph * 6.283 + T.ph;
-      const baseG = R.slow ? windLag(sx(P.px), t, R.lagA, R.lagD) * 0.85 : wind(sx(P.px), t);
-      const Gc = Math.max(0, baseG * ws + 0.12 * windBoost);
-      const pd = disp(P.px, P.py);
-      const cyU = P.y + (reg.h - 2 * P.pad) / T.s * 0.5;
-      const up = cyU < P.py ? 1 : -1;
-      const fq = (1.05 + 0.75 * P.ph) * R.fq;
-      const set = up * 0.06 * Gc * R.limb;
-      const sway = (0.022 * (0.35 + 0.65 * cK) + 0.045 * Gc) * (Math.sin(t * fq + cPh) + 0.45 * Math.sin(t * fq * 2.2 + cPh * 1.7));
-      const flut = (0.008 + 0.024 * P.rim) * (0.4 * cK + Gc) * noise1(t * (2.6 + 1.4 * P.ph) + cPh * 13);
-      const th = (set + sway + flut) * WMASK.leaf;
-      return {
-        cPh, Gc, th,
-        cs: Math.cos(th), sn: Math.sin(th),
-        pivx: sx(P.px) + pd[0] * m, pivy: sy(P.py) + pd[1] * m,
-      };
-    };
-
-    B.look = treeLookIdx.get(T) ?? 0;
+    B.look = T.lookIdx;
     for (const P of T.pieces) {
-      const reg = pieceRegions.get(P) ?? packRegion(P.c);
+      const reg = P.reg;
       const first = B.n;
       if (P.kind === 'wood') {
-        const cw = reg.w / T.cols, chh = reg.h / T.rows, cl = P.cells as Int32Array;
+        const pRows = P.rows ?? T.rows, pCols = P.cols ?? T.cols;
+        const cw = reg.w / pCols, chh = reg.h / pRows, cl = P.cells!;
+        const basePx = x + (P.x - TB.x) * m, basePy = T.base + (P.y - TB.y) * m;
         for (let q = 0; q < cl.length; q += 2) {
           const i = cl[q], j = cl[q + 1], csy = i * chh, csx = j * cw;
           const u = P.x + (csx + cw / 2 - P.pad) / T.s, v = P.y + (csy + chh / 2 - P.pad) / T.s;
-          const d = disp(u, v);
+          calcDisp(T, R, hgt, lean, bob, trail, t, u, v);
           const w = Math.min(cw + 1, reg.w - csx), h = Math.min(chh + 1, reg.h - csy);
-          const e = sx(P.x) + (csx - P.pad) * sc + d[0] * m, f = sy(P.y) + (csy - P.pad) * sc + d[1] * m;
+          const e = basePx + (csx - P.pad) * sc + dispX * m, f = basePy + (csy - P.pad) * sc + dispY * m;
           const ru0 = csx / reg.w, rv0 = csy / reg.h, ru1 = (csx + w) / reg.w, rv1 = (csy + h) / reg.h;
           B.pushRect(e, f, w * sc, h * sc, reg.u0 + ru0 * reg.su, reg.v0 + rv0 * reg.sv, reg.u0 + ru1 * reg.su, reg.v0 + rv1 * reg.sv, 1, 1, 1, 1);
         }
       } else {
-        const {cPh, Gc, cs, sn, pivx, pivy} = clusterMotion(P, reg);
+        calcClusterMotion(T, R, P, x, hgt, lean, bob, trail, ws, cK, windBoost, t);
         const ox = (P.x - P.px) * m - P.pad * sc, oy = (P.y - P.py) * m - P.pad * sc;
         const n = Math.max(1, Math.min(T.strips, Math.round(reg.h * sc / 7)));
         if (n === 1) {
-          B.pushPivot(pivx, pivy, cs, sn, ox, oy, reg.w * sc, reg.h * sc, reg.u0, reg.v0, reg.u0 + reg.su, reg.v0 + reg.sv, 1, 1, 1, 1);
+          B.pushPivot(cmPivX, cmPivY, cmCs, cmSn, ox, oy, reg.w * sc, reg.h * sc, reg.u0, reg.v0, reg.u0 + reg.su, reg.v0 + reg.sv, 1, 1, 1, 1);
         } else {
           const sh = reg.h / n;
-          const cloth = R.cloth * (0.45 * cK + 0.75 * Gc) * 1.3 * WMASK.cloth;
-          const curl = R.limb * 2.4 * Math.max(0, Gc - 0.15) * WMASK.cloth;
+          const cloth = R.cloth * (0.45 * cK + 0.75 * cmGc) * 1.3 * WMASK.cloth;
+          const curl = R.limb * 2.4 * Math.max(0, cmGc - 0.15) * WMASK.cloth;
           for (let kk = 0; kk < n; kk++) {
             const syc = kk * sh, v = P.y + (syc + sh / 2 - P.pad) / T.s, dd = Math.abs(v - P.py) / 60;
-            const dxu = cloth * Math.sin(t * 2.3 * R.fq - v * 0.06 + cPh) * Math.min(1, 0.3 + dd) + curl * Math.pow(Math.min(1.6, dd), 1.3);
-            const dyu = cloth * 0.3 * Math.cos(t * 2.0 * R.fq - v * 0.05 + cPh * 1.3) * Math.min(1, dd);
+            const dxu = cloth * Math.sin(t * 2.3 * R.fq - v * 0.06 + cmPh) * Math.min(1, 0.3 + dd) + curl * Math.pow(Math.min(1.6, dd), 1.3);
+            const dyu = cloth * 0.3 * Math.cos(t * 2.0 * R.fq - v * 0.05 + cmPh * 1.3) * Math.min(1, dd);
             const h = Math.min(sh + 1, reg.h - syc);
             const rv0 = syc / reg.h, rv1 = (syc + h) / reg.h;
-            B.pushPivot(pivx, pivy, cs, sn, ox + dxu * m, oy + syc * sc + dyu * m, reg.w * sc, h * sc,
+            B.pushPivot(cmPivX, cmPivY, cmCs, cmSn, ox + dxu * m, oy + syc * sc + dyu * m, reg.w * sc, h * sc,
               reg.u0, reg.v0 + rv0 * reg.sv, reg.u0 + reg.su, reg.v0 + rv1 * reg.sv, 1, 1, 1, 1);
           }
         }
       }
-      spriteCmd(cmds, reg.tex, first, false);
+      spriteCmd(reg.tex, first, false);
     }
 
-    const ex = EXTRA.get(T);
+    const ex = T.extra;
     if (ex) {
       const first = B.n;
       B.pushRect(x - ex.ax, T.base - ex.ay, ex.reg.w, ex.reg.h, ex.reg.u0, ex.reg.v0, ex.reg.u0 + ex.reg.su, ex.reg.v0 + ex.reg.sv, 1, 1, 1, 1);
-      spriteCmd(cmds, ex.reg.tex, first, false);
+      spriteCmd(ex.reg.tex, first, false);
     }
     B.look = 0;
 
-    const tLights = lightsByTree.get(T), tStars = starsByTree.get(T);
-    if ((tLights || tStars) && tod) {
-      const pointOnTree = (u: number, v: number, piece?: any): [number, number, number] => {
-        if (!piece || piece.kind !== 'cluster') {
-          const d = disp(u, v);
-          return [sx(u) + d[0] * m, sy(v) + d[1] * m, 0];
-        }
-        const P = piece;
-        const reg = pieceRegions.get(P) ?? packRegion(P.c);
-        const {cPh, Gc, th, cs, sn, pivx, pivy} = clusterMotion(P, reg);
-        const n = Math.max(1, Math.min(T.strips, Math.round(reg.h * sc / 7)));
-        let dxu = 0, dyu = 0;
-        if (n > 1) {
-          const sh = reg.h / n;
-          const kk = clamp(Math.floor(((v - P.y) * T.s + P.pad) / sh), 0, n - 1);
-          const vs = P.y + (kk * sh + sh / 2 - P.pad) / T.s, dd = Math.abs(vs - P.py) / 60;
-          const cloth = R.cloth * (0.45 * cK + 0.75 * Gc) * 1.3 * WMASK.cloth;
-          const curl = R.limb * 2.4 * Math.max(0, Gc - 0.15) * WMASK.cloth;
-          dxu = cloth * Math.sin(t * 2.3 * R.fq - vs * 0.06 + cPh) * Math.min(1, 0.3 + dd) + curl * Math.pow(Math.min(1.6, dd), 1.3);
-          dyu = cloth * 0.3 * Math.cos(t * 2.0 * R.fq - vs * 0.05 + cPh * 1.3) * Math.min(1, dd);
-        }
-        const lx = (u - P.px + dxu) * m, ly = (v - P.py + dyu) * m;
-        return [pivx + cs * lx - sn * ly, pivy + sn * lx + cs * ly, th];
-      };
+    const tLights = T.lights, tStars = T.stars;
+    if ((tLights || (tStars && christmasTex)) && tod) {
       B.em = 1;
       const nightK = 1 - tod.day * 0.72;
       if (tLights) {
         const fl = B.n;
         for (const L of tLights) {
-          const [lx, ly] = pointOnTree(L.u, L.v, L.piece);
+          calcPointOnTree(T, R, x, hgt, lean, bob, trail, ws, cK, windBoost, t, L.u, L.v, L.piece);
           const tw = 0.68 + 0.32 * Math.sin(t * L.freq + L.ph) * (0.75 + 0.25 * Math.cos(t * L.freq * 2.1 + L.ph * 1.7));
           const hs = (18 + 20 * nightK) * L.s * m, cs = (5.0 + 3.4 * nightK) * L.s * m;
-          B.pushRot(lx, ly, 0, hs, hs, 0, 0, 1, 1, L.col[0], L.col[1], L.col[2], tw * (0.16 + 0.36 * nightK));
-          B.pushRot(lx, ly, 0, cs, cs, 0, 0, 1, 1, L.col[0], L.col[1], L.col[2], tw * (0.68 + 0.32 * nightK));
+          B.pushRot(ptX, ptY, 0, hs, hs, 0, 0, 1, 1, L.col[0], L.col[1], L.col[2], tw * (0.16 + 0.36 * nightK));
+          B.pushRot(ptX, ptY, 0, cs, cs, 0, 0, 1, 1, L.col[0], L.col[1], L.col[2], tw * (0.68 + 0.32 * nightK));
         }
-        spriteCmd(cmds, moteTex, fl, true);
+        spriteCmd(moteTex, fl, true);
       }
-      if (tStars) {
+      if (tStars && christmasTex) {
         for (const S of tStars) {
-          const [stx, sty, th] = pointOnTree(S.u, S.v, S.piece);
+          calcPointOnTree(T, R, x, hgt, lean, bob, trail, ws, cK, windBoost, t, S.u, S.v, S.piece);
           const pulse = 0.86 + 0.14 * Math.sin(t * 2.1 + S.ph);
           const gh = B.n, gs = (86 + 52 * nightK) * S.s * m;
-          B.pushRot(stx, sty, 0, gs, gs, 0, 0, 1, 1, 1.0, 0.84, 0.44, pulse * (0.28 + 0.42 * nightK));
-          spriteCmd(cmds, moteTex, gh, true);
+          B.pushRot(ptX, ptY, 0, gs, gs, 0, 0, 1, 1, 1.0, 0.84, 0.44, pulse * (0.28 + 0.42 * nightK));
+          spriteCmd(moteTex, gh, true);
           const sf = B.n, ss = 56 * S.s * m;
-          B.pushRot(stx, sty, th * 0.65, ss, ss, 0, 0, 1, 1, 1, 1, 1, 1);
-          spriteCmd(cmds, starTex, sf, false);
+          B.pushRot(ptX, ptY, ptTh * 0.65, ss, ss, 0, 0, 1, 1, 1, 1, 1, 1);
+          spriteCmd(christmasTex.starTex, sf, false);
         }
       }
       B.em = 0;
     }
   }
 
-  function emitShadowLayer(cmds: Cmd[], Ts: any[], t: number, p: number, alpha: number, windScale = 1, windBoost = 0) {
+  function emitShadowLayer(Ts: GpuTree[], t: number, p: number, alpha: number, windScale = 1, windBoost = 0) {
     if (!Ts.length) return;
     const first = B.n, cK = Math.min(1, windScale);
+    const cos02 = Math.cos(0.2), sin02 = Math.sin(0.2);
     for (const T of Ts) {
       const x = T.x - PAN * T.par * p;
       if (x < -900 || x > W + 900) continue;
-      const R = T.cr * T.m * (T.flat ? 0.7 : T.cls === 'hero' ? 1.25 : 1);
+      const R = T.cr * T.m * (T.flatReg ? 0.7 : T.cls === 'hero' ? 1.25 : 1);
       const Gc = wind(x, t) * windScale + 0.12 * windBoost;
       const ax = x - R * 0.35 + R * 0.03 * cK * noise1(t * 0.7 + T.ph) + Gc * R * 0.03, ay = T.base + 2;
-      B.pushPivot(ax, ay, Math.cos(0.2), Math.sin(0.2), 0, -R * 0.2, R * 2.7, R * 0.46, 0, 0, 1, 1, 1, 1, 1, alpha * 0.9);
+      B.pushPivot(ax, ay, cos02, sin02, 0, -R * 0.2, R * 2.7, R * 0.46, 0, 0, 1, 1, 1, 1, 1, alpha * 0.9);
     }
-    spriteCmd(cmds, shadowT, first, false);
+    spriteCmd(shadowT, first, false);
   }
 
-  function emitLeaves(cmds: Cmd[], t: number, p: number, windScale = 1) {
-    const Ls = Scene.leaves as any[];
-    if (!Ls || !Ls.length) return;
+  const SAKURA_COLS: [number, number, number][] = [
+    [1.0, 0.78, 0.87],
+    [1.0, 0.90, 0.94],
+    [0.97, 0.65, 0.78],
+  ];
+  function emitLeaves(t: number, p: number, windScale = 1) {
+    if (!gpuLeaves.length) return;
     const lt = modT(t), cyc = Math.floor(t / LOOP) * LOOP;
     const wCarry = Math.max(0.3, windScale);
-    const sakura = curFlowerMode === 'sakura' && !isWinterLike(Scene.season) && Scene.season !== 'halloween';
-    const cont = Scene.season === 'autumn' || sakura;
-    const SAKURA_COLS: [number, number, number][] = [
-      [1.0, 0.78, 0.87],
-      [1.0, 0.90, 0.94],
-      [0.97, 0.65, 0.78],
-    ];
+    const sakura = curFlowerMode === 'sakura' && !isWinterLike(season) && season !== 'halloween';
+    const cont = season === 'autumn' || sakura;
     const first = B.n;
-    for (let li = 0; li < Ls.length; li++) {
-      const L = Ls[li];
+    for (let li = 0; li < gpuLeaves.length; li++) {
+      const L = gpuLeaves[li];
       const wrapEarly = cont && lt < L.tr && li % 3 === 0;
       if (lt < L.tr && !wrapEarly) continue;
       const effTr = wrapEarly ? L.tr - LOOP : L.tr;
@@ -2493,38 +2743,41 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
       if (d0 < 0 || d0 > 13.5) continue;
       const isPetal = sakura && (li % 5 < 3);
       const T = L.T;
-      const x0 = T.x + (L.u - 337) * T.m, y0 = T.base + (L.v - 1066) * T.m;
+      const x0 = T.x + (L.u - 337) * T.m - PAN * T.par * p, y0 = T.base + (L.v - 1066) * T.m;
       const vyMul = isPetal ? 0.62 : 1;
-      const at = (tt: number): [number, number] => {
-        const d = Math.max(0, tt - effTr);
-        const carry = L.vx * (windInt(cyc + tt) - windInt(cyc + effTr)) * wCarry;
-        return [x0 + carry + 14 * T.m * Math.sin(tt * L.fr * 0.7 + L.ph) - PAN * T.par * p,
-          y0 + L.vy * vyMul * d + 18 * T.m * Math.sin(tt * L.fr * 0.9 + L.ph) * Math.min(1, d)];
-      };
-      const col = isPetal ? SAKURA_COLS[li % SAKURA_COLS.length] : leafColors[li];
+      const wEff = windInt(cyc + effTr);
+      const d = Math.max(0, lt - effTr);
+      const ax0 = x0 + L.vx * (windInt(cyc + lt) - wEff) * wCarry + 14 * T.m * Math.sin(lt * L.fr * 0.7 + L.ph);
+      const ay0 = y0 + L.vy * vyMul * d + 18 * T.m * Math.sin(lt * L.fr * 0.9 + L.ph) * Math.min(1, d);
       const fadeInOut = wrapEarly ? sstep(0, 0.7, d0) * (1 - sstep(10.5, 13.5, d0)) : 1;
-      const a0 = at(lt);
-      if (a0[0] < -60 || a0[0] > W + 60 || a0[1] > H + 40 || fadeInOut < 0.02) continue;
-      const emit = (tt: number, alpha: number) => {
-        const pt = at(tt), flip = Math.cos(tt * L.fr * 1.5 + L.ph);
-        const s = isPetal ? L.s * 0.82 : L.s;
-        const rot = tt * L.fr * (isPetal ? 1.15 : 0.8) + L.ph;
-        const dark = flip < 0 ? 0.78 : 1;
-        B.pushRot(pt[0], pt[1], rot, 2.1 * s, (isPetal ? 1.75 : 1.5) * s, 0, 0, 1, 1, col[0] * dark, col[1] * dark, col[2] * dark, alpha * fadeInOut);
-      };
+      if (ax0 < -60 || ax0 > W + 60 || ay0 > H + 40 || fadeInOut < 0.02) continue;
+      let cr = L.r, cg = L.g, cb = L.b;
+      if (isPetal) {
+        const sc = SAKURA_COLS[li % SAKURA_COLS.length];
+        cr = sc[0]; cg = sc[1]; cb = sc[2];
+      }
+      const s = isPetal ? L.s * 0.82 : L.s;
+      const rw = 2.1 * s, rh = (isPetal ? 1.75 : 1.5) * s;
+      const rotMul = isPetal ? 1.15 : 0.8;
       for (let q = 2; q >= 1; q--) {
         const tb = lt - q * 0.012;
         if (tb < effTr) continue;
-        const pb = at(tb);
-        if (Math.hypot(a0[0] - pb[0], a0[1] - pb[1]) < 1.5) continue;
-        emit(tb, 0.17 * (3 - q) / 2);
+        const db = Math.max(0, tb - effTr);
+        const bx = x0 + L.vx * (windInt(cyc + tb) - wEff) * wCarry + 14 * T.m * Math.sin(tb * L.fr * 0.7 + L.ph);
+        const by = y0 + L.vy * vyMul * db + 18 * T.m * Math.sin(tb * L.fr * 0.9 + L.ph) * Math.min(1, db);
+        if (Math.hypot(ax0 - bx, ay0 - by) < 1.5) continue;
+        const flip = Math.cos(tb * L.fr * 1.5 + L.ph);
+        const dark = flip < 0 ? 0.78 : 1;
+        B.pushRot(bx, by, tb * L.fr * rotMul + L.ph, rw, rh, 0, 0, 1, 1, cr * dark, cg * dark, cb * dark, (0.17 * (3 - q) / 2) * fadeInOut);
       }
-      emit(lt, 1);
+      const flip = Math.cos(lt * L.fr * 1.5 + L.ph);
+      const dark = flip < 0 ? 0.78 : 1;
+      B.pushRot(ax0, ay0, lt * L.fr * rotMul + L.ph, rw, rh, 0, 0, 1, 1, cr * dark, cg * dark, cb * dark, fadeInOut);
     }
-    spriteCmd(cmds, leafTex, first, false);
+    spriteCmd(leafTex, first, false);
   }
 
-  function emitMotes(cmds: Cmd[], t: number, p: number, vis: number, golden = 0) {
+  function emitMotes(t: number, p: number, vis: number, golden = 0) {
     const k = (0.85 * sstep(18.5, 20.5, modT(t)) + 0.25 + 0.55 * golden) * vis;
     if (k <= 0.01) return;
     const r = rng(404), first = B.n;
@@ -2539,119 +2792,146 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
       B.pushRot(x, y, 0, sz * 6, sz * 6, 0, 0, 1, 1, 1, g1, b1, al * 0.18 * k);
       B.pushRot(x, y, 0, sz * 2, sz * 2, 0, 0, 1, 1, 1, g2, b2, al * 0.85 * k);
     }
-    spriteCmd(cmds, moteTex, first, true);
+    spriteCmd(moteTex, first, true);
   }
 
-  function tipOf(b: any, t: number, p: number, wx: WeatherState) {
+  let tipTx = 0, tipTy = 0, tipCx = 0, tipCy = 0;
+  function calcTipOf(b: any, t: number, p: number, wx: WeatherState) {
     const sx = b.x - PAN * b.par * p;
     const ws = wx.windScale, cK = Math.min(1, ws);
     const wv = (wind(sx, t) + 0.55 * Math.max(-0.3, ripple(sx, b.y, t, HOR))) * ws + wx.windBoost * 0.25;
     const gk = Math.max(0, wv - 0.3);
     const ang = Math.max(-0.35, Math.min(1.3, b.lean + 0.18 + (wv * 0.8 + (0.18 * (0.3 + 0.7 * cK) + 0.25 * gk) * Math.sin(t * 5.6 + b.ph + b.x * 0.03)) * b.flex * 2.2));
-    const tx = sx + Math.sin(ang) * b.h * 0.95, ty = b.y - Math.cos(ang) * b.h * 0.95;
-    const cx = sx + Math.sin(ang * 0.35) * b.h * 0.55, cy = b.y - Math.cos(ang * 0.35) * b.h * 0.55;
-    return {sx, tx, ty, cx, cy};
+    tipTx = sx + Math.sin(ang) * b.h * 0.95; tipTy = b.y - Math.cos(ang) * b.h * 0.95;
+    tipCx = sx + Math.sin(ang * 0.35) * b.h * 0.55; tipCy = b.y - Math.cos(ang * 0.35) * b.h * 0.55;
   }
-  function emitFlowers(cmds: Cmd[], list: any[], t: number, p: number, wx: WeatherState) {
+  const flowerCenters: number[] = [];
+  function emitFlowers(list: any[], t: number, p: number, wx: WeatherState) {
     if (!list.length) return;
     const f0 = B.n;
-    const centers: {x: number; y: number; D: number; c: RGBA}[] = [];
-    for (const b of list) {
+    flowerCenters.length = 0;
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i];
       if (b.kind !== 3) continue;
-      const q = tipOf(b, t, p, wx);
-      if (q.tx < -80 || q.tx > W + 80) continue;
+      calcTipOf(b, t, p, wx);
+      if (tipTx < -80 || tipTx > W + 80) continue;
       const s = Math.max(1.4, b.w * 2.6), D = 3.2 * s;
-      B.pushRot(q.tx, q.ty, 0, D, D, 0, 0, 1, 1, b.col[0], b.col[1], b.col[2], b.col[3]);
-      centers.push({x: q.tx, y: q.ty, D, c: b.centerCol});
+      B.pushRot(tipTx, tipTy, 0, D, D, 0, 0, 1, 1, b.col[0], b.col[1], b.col[2], b.col[3]);
+      const cc = b.centerCol;
+      flowerCenters.push(tipTx, tipTy, D, cc[0], cc[1], cc[2], cc[3]);
     }
-    spriteCmd(cmds, flowerTex, f0, false);
-    if (centers.length) {
+    spriteCmd(flowerTex, f0, false);
+    if (flowerCenters.length) {
       const c0 = B.n;
-      for (const ct of centers) {
-        B.pushRot(ct.x, ct.y, 0, ct.D, ct.D, 0, 0, 1, 1, ct.c[0], ct.c[1], ct.c[2], ct.c[3]);
+      for (let i = 0; i < flowerCenters.length; i += 7) {
+        B.pushRot(flowerCenters[i], flowerCenters[i + 1], 0, flowerCenters[i + 2], flowerCenters[i + 2], 0, 0, 1, 1,
+          flowerCenters[i + 3], flowerCenters[i + 4], flowerCenters[i + 5], flowerCenters[i + 6]);
       }
-      spriteCmd(cmds, flowerCenterTex, c0, false);
+      spriteCmd(flowerCenterTex, c0, false);
     }
     const s0 = B.n;
-    for (const b of list) {
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i];
       if (b.kind !== 2) continue;
-      const q = tipOf(b, t, p, wx);
-      if (q.tx < -80 || q.tx > W + 80) continue;
-      const rot = Math.atan2(-(q.tx - q.cx), q.ty - q.cy);
-      B.pushRot(q.tx, q.ty, rot, 3.77 * b.w, 10.1 * b.w, 0, 0, 1, 1, b.col[0], b.col[1], b.col[2], b.col[3]);
+      calcTipOf(b, t, p, wx);
+      if (tipTx < -80 || tipTx > W + 80) continue;
+      const rot = Math.atan2(-(tipTx - tipCx), tipTy - tipCy);
+      B.pushRot(tipTx, tipTy, rot, 3.77 * b.w, 10.1 * b.w, 0, 0, 1, 1, b.col[0], b.col[1], b.col[2], b.col[3]);
     }
-    spriteCmd(cmds, seedTex, s0, false);
+    spriteCmd(seedTex, s0, false);
   }
 
-  function drawStatic(cmds: Cmd[], tex: Tex, dx: number, dy: number) {
+  function drawStatic(tex: Tex, dx: number, dy: number) {
     const first = B.n;
     B.pushRect(dx, dy, tex.w, tex.h, 0, 0, 1, 1, 1, 1, 1, 1);
-    spriteCmd(cmds, tex, first, false);
+    spriteCmd(tex, first, false);
   }
 
-  function bandAt(t: number) {
+  let bandCxOut = 0, bandAOut = 0;
+  function calcBandAt(t: number): boolean {
     const u = clamp((modT(t) - 12.9) / 4.6);
-    if (u <= 0 || u >= 1) return null;
+    if (u <= 0 || u >= 1) return false;
     const e = u * u * (3 - 2 * u) * 0.3 + u * 0.7;
-    return {cx: -1150 + e * (W + 2300), a: Math.min(1, u * 7, (1 - u) * 7)};
+    bandCxOut = -1150 + e * (W + 2300);
+    bandAOut = Math.min(1, u * 7, (1 - u) * 7);
+    return true;
   }
 
   const hsh = (n: number) => { const s = Math.sin(n * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); };
+  const mix = (a: number, b: number, u: number) => a + (b - a) * u;
+  const mix3Into = (out: [number, number, number], a: [number, number, number], b: [number, number, number], u: number) => {
+    out[0] = a[0] + (b[0] - a[0]) * u;
+    out[1] = a[1] + (b[1] - a[1]) * u;
+    out[2] = a[2] + (b[2] - a[2]) * u;
+  };
+
+  const starHalos: number[] = [];
+  const starGlints: number[] = [];
+  const meteorHeads: number[] = [];
 
   // night & day sky: gradient overlay, stars, meteors, moon, sun (all emissive: the grade does not touch them)
-  function emitSky(cmds: Cmd[], tod: TOD, t: number, skyX: number) {
+  function emitSky(tod: TOD, t: number, skyX: number) {
     B.em = 1;
     if (tod.skyA > 0.002) {
       updateSkyGrad(tod);
       const f = B.n;
-      B.pushRect(skyX, 0, Scene.skyBare.width, Scene.skyBare.height, 0, 0, 1, 1, 1, 1, 1, tod.skyA);
-      spriteCmd(cmds, skyGradTex, f, false);
+      B.pushRect(skyX, 0, skyBareW, skyBareH, 0, 0, 1, 1, 1, 1, 1, tod.skyA);
+      spriteCmd(skyGradTex, f, false);
     }
     const mwVis = tod.stars * tod.night * (1 - 0.65 * tod.moonIllum * tod.moonA);
     if (mwVis > 0.02) {
       const f = B.n;
       const mwRot = (isSouth() ? 0.34 : -0.34) + 0.04 * Math.sin(2 * Math.PI * ((tod.secs % 86164.09) / 86164.09));
       B.pushRot(W * 0.56 + skyX * 0.5, HOR * 0.38, mwRot, 1460, 500, 0, 0, 1, 1, 0.82, 0.88, 1.0, mwVis * 0.55);
-      spriteCmd(cmds, milkyWayTex, f, true);
+      spriteCmd(milkyWayTex, f, true);
     }
     if (tod.stars > 0.003) {
       const rot = (isSouth() ? -1 : 1) * 2 * Math.PI * ((tod.secs % 86164.09) / 86164.09);
-      const halos: {x: number; y: number; sz: number; col: [number, number, number]; al: number}[] = [];
-      const glints: {x: number; y: number; sz: number; col: [number, number, number]; al: number}[] = [];
+      starHalos.length = 0;
+      starGlints.length = 0;
       const f = B.n;
-      for (const s of stars) {
-        const a = s.a + rot;
-        const x = STAR_CX + s.r * Math.cos(a) + skyX * 0.5, y = STAR_CY + s.r * Math.sin(a);
+      for (let i = 0; i < STAR_COUNT; i++) {
+        const o = i * 8;
+        const a = starsBuf[o] + rot;
+        const rad = starsBuf[o + 1];
+        const x = STAR_CX + rad * Math.cos(a) + skyX * 0.5, y = STAR_CY + rad * Math.sin(a);
         if (y > HOR - 12 || y < -10 || x < -10 || x > W + 10) continue;
-        const tw = 0.72 + 0.28 * Math.sin(t * s.tw + s.ph) * (0.6 + 0.4 * Math.sin(t * s.tw * 2.7 + s.ph * 3));
-        const baseBr = s.faint ? (0.24 + 0.52 * s.m) : (0.38 + 0.62 * s.m);
+        const mSigned = starsBuf[o + 2];
+        const faint = mSigned < 0;
+        const m = faint ? -mSigned : mSigned;
+        const twRate = starsBuf[o + 6], ph = starsBuf[o + 7];
+        const tw = 0.72 + 0.28 * Math.sin(t * twRate + ph) * (0.6 + 0.4 * Math.sin(t * twRate * 2.7 + ph * 3));
+        const baseBr = faint ? (0.24 + 0.52 * m) : (0.38 + 0.62 * m);
         const al = tod.stars * baseBr * tw * sstep(HOR - 12, HOR - 135, y);
         if (al < 0.01) continue;
-        const sz = s.faint ? 1.9 + 1.8 * (s.m / 0.45) : 2.6 + 5.2 * s.m;
-        const aOut = s.faint ? Math.min(0.85, al * 0.85) : Math.min(1, al * 1.35);
-        B.pushRot(x, y, 0, sz, sz, 0, 0, 1, 1, s.col[0], s.col[1], s.col[2], aOut);
-        if (!s.faint && s.m > 0.44) halos.push({x, y, sz: sz * 3.3, col: s.col, al: al * 0.16});
-        if (!s.faint && s.m > 0.78) glints.push({x, y, sz: sz * 3.8, col: s.col, al: al * 0.36});
+        const cr = starsBuf[o + 3], cg = starsBuf[o + 4], cb = starsBuf[o + 5];
+        const sz = faint ? 1.9 + 1.8 * (m / 0.45) : 2.6 + 5.2 * m;
+        const aOut = faint ? Math.min(0.85, al * 0.85) : Math.min(1, al * 1.35);
+        B.pushRot(x, y, 0, sz, sz, 0, 0, 1, 1, cr, cg, cb, aOut);
+        if (!faint && m > 0.44) starHalos.push(x, y, sz * 3.3, cr, cg, cb, al * 0.16);
+        if (!faint && m > 0.78) starGlints.push(x, y, sz * 3.8, cr, cg, cb, al * 0.36);
       }
-      spriteCmd(cmds, starPointTex, f, true);
-      if (halos.length > 0) {
+      spriteCmd(starPointTex, f, true);
+      if (starHalos.length > 0) {
         const fh = B.n;
-        for (const h of halos) {
-          B.pushRot(h.x, h.y, 0, h.sz, h.sz, 0, 0, 1, 1, h.col[0] * 0.82, h.col[1] * 0.88, h.col[2], h.al);
+        for (let i = 0; i < starHalos.length; i += 7) {
+          B.pushRot(starHalos[i], starHalos[i + 1], 0, starHalos[i + 2], starHalos[i + 2], 0, 0, 1, 1,
+            starHalos[i + 3] * 0.82, starHalos[i + 4] * 0.88, starHalos[i + 5], starHalos[i + 6]);
         }
-        spriteCmd(cmds, moteTex, fh, true);
+        spriteCmd(moteTex, fh, true);
       }
-      if (glints.length > 0) {
+      if (starGlints.length > 0) {
         const fg = B.n;
-        for (const g of glints) {
-          B.pushRot(g.x, g.y, 0, g.sz, g.sz, 0, 0, 1, 1, g.col[0], g.col[1], g.col[2], g.al);
+        for (let i = 0; i < starGlints.length; i += 7) {
+          B.pushRot(starGlints[i], starGlints[i + 1], 0, starGlints[i + 2], starGlints[i + 2], 0, 0, 1, 1,
+            starGlints[i + 3], starGlints[i + 4], starGlints[i + 5], starGlints[i + 6]);
         }
-        spriteCmd(cmds, starGlintTex, fg, true);
+        spriteCmd(starGlintTex, fg, true);
       }
     }
     if (tod.meteors > 0.01) {
       const SL = 12.0, s0 = Math.floor(t / SL), f = B.n;
-      const heads: {x: number; y: number; sz: number; br: number; col: [number, number, number]}[] = [];
+      meteorHeads.length = 0;
       for (let s = s0 - 1; s <= s0; s++) {
         if (hsh(s * 1.37 + 0.5) > 0.78) continue;                 // ~1 shooting star every ~15s on average, with natural pauses
         const dur = 0.78 + hsh(s * 3.7 + 1) * 0.62;
@@ -2673,59 +2953,66 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
         const br = (0.68 + 0.32 * hsh(s * 17.1 + 8)) * env * tod.meteors * sstep(HOR - 40, HOR - 190, hy);
         if (br < 0.01) continue;
         const warm = hsh(s * 19.3 + 9) > 0.72;
-        const tailCol: [number, number, number] = warm ? [1.0, 0.86, 0.68] : [0.72, 0.86, 1.0];
-        const coreCol: [number, number, number] = warm ? [1.0, 0.96, 0.86] : [0.96, 0.99, 1.0];
-        B.pushRot(cx, cy, ang, tl, 13, 0, 0, 1, 1, tailCol[0], tailCol[1], tailCol[2], br * 0.40);
-        B.pushRot(cx, cy, ang, tl, 3.6, 0, 0, 1, 1, coreCol[0], coreCol[1], coreCol[2], br);
-        heads.push({x: hx, y: hy, sz: 10 + 5 * (len / 660), br, col: coreCol});
+        const tr = warm ? 1.0 : 0.72, tg = warm ? 0.86 : 0.86, tb = warm ? 0.68 : 1.0;
+        const cr = warm ? 1.0 : 0.96, cg = warm ? 0.96 : 0.99, cb = warm ? 0.86 : 1.0;
+        B.pushRot(cx, cy, ang, tl, 13, 0, 0, 1, 1, tr, tg, tb, br * 0.40);
+        B.pushRot(cx, cy, ang, tl, 3.6, 0, 0, 1, 1, cr, cg, cb, br);
+        meteorHeads.push(hx, hy, 10 + 5 * (len / 660), br, cr, cg, cb);
       }
-      spriteCmd(cmds, streakTex, f, true);
-      if (heads.length > 0) {
+      spriteCmd(streakTex, f, true);
+      if (meteorHeads.length > 0) {
         const fh = B.n;
-        for (const h of heads) {
-          B.pushRot(h.x, h.y, 0, h.sz * 2.8, h.sz * 2.8, 0, 0, 1, 1, h.col[0] * 0.85, h.col[1] * 0.92, h.col[2], h.br * 0.42);
+        for (let i = 0; i < meteorHeads.length; i += 7) {
+          const sz = meteorHeads[i + 2] * 2.8;
+          B.pushRot(meteorHeads[i], meteorHeads[i + 1], 0, sz, sz, 0, 0, 1, 1,
+            meteorHeads[i + 4] * 0.85, meteorHeads[i + 5] * 0.92, meteorHeads[i + 6], meteorHeads[i + 3] * 0.42);
         }
-        spriteCmd(cmds, moteTex, fh, true);
+        spriteCmd(moteTex, fh, true);
         const fp = B.n;
-        for (const h of heads) {
-          B.pushRot(h.x, h.y, 0, h.sz, h.sz, 0, 0, 1, 1, h.col[0], h.col[1], h.col[2], Math.min(1, h.br * 1.15));
+        for (let i = 0; i < meteorHeads.length; i += 7) {
+          const sz = meteorHeads[i + 2];
+          B.pushRot(meteorHeads[i], meteorHeads[i + 1], 0, sz, sz, 0, 0, 1, 1,
+            meteorHeads[i + 4], meteorHeads[i + 5], meteorHeads[i + 6], Math.min(1, meteorHeads[i + 3] * 1.15));
         }
-        spriteCmd(cmds, starPointTex, fp, true);
+        spriteCmd(starPointTex, fp, true);
       }
     }
     if (tod.moonA > 0.003 && tod.moonY < HOR + 55) {
       updateMoon(tod.moonPhase);
       const mx = tod.moonX + skyX, my = tod.moonY, D = 84 * (MR * 2 + 4) / (MR * 2);
-      const mix = (a: number, b: number, u: number) => a + (b - a) * u;
       const hA = tod.moonA * mix(0.28, 1.0, tod.night) * (0.42 + 0.58 * tod.moonIllum);
       if (hA > 0.003) {
         const f = B.n;
         B.pushRot(mx, my, 0, 640, 640, 0, 0, 1, 1, 0.48, 0.65, 0.98, hA * 0.28);
         B.pushRot(mx, my, 0, 290, 290, 0, 0, 1, 1, 0.75, 0.87, 1.0, hA * 0.42);
         B.pushRot(mx, my, 0, 145, 145, 0, 0, 1, 1, 0.97, 0.99, 1.0, hA * 0.46);
-        spriteCmd(cmds, moonHaloTex, f, true);
+        spriteCmd(moonHaloTex, f, true);
       }
       const f = B.n;
       B.pushRot(mx, my, 0, D, D, 0, 0, 1, 1, 1, 1, 1, tod.moonA);
-      spriteCmd(cmds, moonTex, f, false);
+      spriteCmd(moonTex, f, false);
       const fa = B.n;
       B.pushRot(mx, my, 0, D * 1.02, D * 1.02, 0, 0, 1, 1, 0.98, 0.99, 1.0, tod.moonA * tod.night * 0.22);
-      spriteCmd(cmds, moonTex, fa, true);
+      spriteCmd(moonTex, fa, true);
     }
     if (tod.sunA > 0.003) {
-      const f = B.n, sc = 1 + 0.3 * tod.warm, c = tod.sunCol;
-      B.pushRot(tod.sunX + skyX, tod.sunY, 0, SUNR * 2 * sc, SUNR * 2 * sc, 0, 0, 1, 1, c[0], c[1], c[2], tod.sunA);
-      spriteCmd(cmds, sunTex, f, false);
+      const sc = 1 + 0.3 * tod.warm, c = tod.sunCol, sx = tod.sunX + skyX, sy = tod.sunY;
+      const fh = B.n;
+      B.pushRot(sx, sy, 0, SUNR * 2 * sc, SUNR * 2 * sc, 0, 0, 1, 1, c[0], c[1], c[2], tod.sunA);
+      spriteCmd(sunHaloTex, fh, false);
+      const fd = B.n;
+      B.pushRot(sx, sy, 0, 64 * sc, 64 * sc, 0, 0, 1, 1, c[0], c[1], c[2], tod.sunA);
+      spriteCmd(sunDiskTex, fd, false);
     }
     B.em = 0;
   }
 
   // fireflies: tiny lanterns drifting over the meadow (Halloween amber, Christmas/New Year champagne, icy winter)
-  function emitFireflies(cmds: Cmd[], tod: TOD, t: number, p: number, near: boolean) {
+  function emitFireflies(tod: TOD, t: number, p: number, near: boolean) {
     if (tod.fireflies < 0.01) return;
     B.em = 1;
     const f = B.n;
-    const isXmas = Scene.season === 'christmas', isHallow = Scene.season === 'halloween', isWin = isWinterLike(Scene.season), isNY = Scene.season === 'newyear';
+    const isXmas = season === 'christmas', isHallow = season === 'halloween', isWin = isWinterLike(season), isNY = season === 'newyear';
     const cr = (isXmas || isHallow || isNY) ? 1.0 : isWin ? 0.78 : 0.72;
     const cg = isHallow ? 0.62 : isNY ? 0.92 : isXmas ? 0.90 : isWin ? 0.92 : 1.0;
     const cb = isHallow ? 0.22 : isNY ? 0.54 : isXmas ? 0.65 : isWin ? 1.0 : 0.38;
@@ -2743,41 +3030,40 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
       B.pushRot(x, y, 0, 26 * s, 26 * s, 0, 0, 1, 1, cr, cg, cb, a * 0.28);
       B.pushRot(x, y, 0, 5 * s, 5 * s, 0, 0, 1, 1, 1, (isXmas || isNY) ? 0.98 : 1, isWin ? 0.95 : 0.75, a);
     }
-    spriteCmd(cmds, moteTex, f, true);
+    spriteCmd(moteTex, f, true);
     B.em = 0;
   }
 
-  function emitChristmasSnowGlow(cmds: Cmd[], tod: TOD, t: number, p: number) {
-    if (Scene.season !== 'christmas' && Scene.season !== 'newyear') return;
-    const isNY = Scene.season === 'newyear';
+  function emitChristmasSnowGlow(tod: TOD, t: number, p: number) {
+    if (season !== 'christmas' && season !== 'newyear') return;
+    const isNY = season === 'newyear';
     const glow = clamp(1 - tod.day * 0.85, 0.08, 1);
     B.em = 1;
     const f = B.n;
-    for (const T of Scene.L23.trees) {
-      if (!lightsByTree.has(T) && !starsByTree.has(T)) continue;
+    for (const T of L23Trees) {
+      if (!T.lights && !T.stars) continue;
       const x = T.x - PAN * T.par * p;
       if (x < -800 || x > W + 800) continue;
       const pulse = 0.92 + 0.08 * Math.sin(t * 2.1 + T.ph);
       const gw = T.cr * 2.2 * T.m, gh = Math.max(28, 56 * T.m);
       B.pushRot(x, T.base + 8 * T.m, 0, gw, gh, 0, 0, 1, 1, 1.0, isNY ? 0.80 : 0.72, isNY ? 0.42 : 0.34, (isNY ? 0.06 + 0.16 * glow : 0.1 + 0.24 * glow) * pulse);
     }
-    spriteCmd(cmds, moteTex, f, true);
+    spriteCmd(moteTex, f, true);
     B.em = 0;
   }
 
-  function emitPumpkins(cmds: Cmd[], tod: TOD, t: number, p: number, layer: 'L23' | 'L2' | 'L1') {
-    const list = (Scene.pumpkins ?? []) as Pumpkin[];
-    if (!list.length) return;
+  function emitPumpkins(tod: TOD, t: number, p: number, layer: 'L23' | 'L2' | 'L1') {
+    if (!pumpkins.length || !halloweenTex) return;
     const nightK = clamp(1 - tod.day * 0.94, 0, 1);
     const glowVis = sstep(0.05, 0.85, nightK);
-    for (const P of list) {
+    for (const P of pumpkins) {
       if (P.layer !== layer) continue;
       const x = P.x - PAN * P.par * p;
       if (x < -160 || x > W + 160) continue;
       const sz = 74 * P.s;
       const cs = Math.cos(P.rot), sn = Math.sin(P.rot);
       const cy = P.y - sz * 0.29;
-      const glowTex = pumpkinGlowTex[P.variant];
+      const glowTex = halloweenTex.pumpkinGlowTex[P.variant];
       const gust = Math.max(0, wind(x, t));
       const flick = 0.85
         + 0.08 * Math.sin(t * 2.3 + P.ph)
@@ -2787,70 +3073,73 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
       // contact shadow + warm candlelight spill on the ground
       const fs = B.n;
       B.pushRot(x + sz * 0.04, P.y + sz * 0.02, 0, sz * 0.92, sz * 0.26, 0, 0, 1, 1, 1, 1, 1, 0.48);
-      spriteCmd(cmds, shadowT, fs, false);
+      spriteCmd(shadowT, fs, false);
 
       if (glowTex && glowVis > 0.01) {
         B.em = 1;
         const fg = B.n;
         B.pushRot(x, P.y + sz * 0.05, 0, sz * 2.15, sz * 0.74, 0, 0, 1, 1, 1.0, 0.52, 0.12, (0.06 + 0.40 * glowVis) * flick);
-        spriteCmd(cmds, moteTex, fg, true);
+        spriteCmd(moteTex, fg, true);
         B.em = 0;
       }
 
       // sculptural lobed pumpkin body (day/night graded, resting flush on P.y)
       const fb = B.n;
       B.pushPivot(x, P.y, cs, sn, -sz * 0.5, -sz * 0.875, sz, sz, 0, 0, 1, 1, 1, 1, 1, 1);
-      spriteCmd(cmds, pumpkinTex[P.variant], fb, false);
+      spriteCmd(halloweenTex.pumpkinTex[P.variant], fb, false);
 
       // flickering emissive carved jack-o'-lantern face + warm ambient halo
       if (glowTex && glowVis > 0.01) {
         B.em = 1;
         const ff = B.n;
         B.pushPivot(x, P.y, cs, sn, -sz * 0.5, -sz * 0.875, sz, sz, 0, 0, 1, 1, 1.0, 0.96, 0.86, clamp((0.16 + 0.92 * glowVis) * flick, 0, 1));
-        spriteCmd(cmds, glowTex, ff, true);
+        spriteCmd(glowTex, ff, true);
         const fh = B.n;
         B.pushRot(x, cy + sz * 0.02, 0, sz * 1.42, sz * 1.22, 0, 0, 1, 1, 1.0, 0.54, 0.12, (0.05 + 0.27 * glowVis) * flick);
-        spriteCmd(cmds, moteTex, fh, true);
+        spriteCmd(moteTex, fh, true);
         B.em = 0;
       }
     }
   }
 
-  function emitBats(cmds: Cmd[], tod: TOD, t: number, p: number, distant: boolean) {
-    if (Scene.season !== 'halloween') return;
+  const batPasses: number[] = [];
+  function emitBats(tod: TOD, t: number, p: number, distant: boolean) {
+    if (season !== 'halloween' || !halloweenTex) return;
     B.em = 1;
     const f = B.n;
-    const mix = (a: number, b: number, u: number) => a + (b - a) * u;
     const r = mix(0.14, 0.04, tod.night), g = mix(0.12, 0.04, tod.night), b = mix(0.20, 0.09, tod.night);
     const al = mix(0.76, 0.94, tod.night);
     if (distant) {
       // distant flock crossing the open upper sky occasionally
       const SL = 28;
       const s0 = Math.floor(t / SL);
-      const passes: {s: number; u: number}[] = forceBats ? [{s: 5, u: ((t / 12) + 0.48) % 1}] : [];
-      if (!forceBats) {
+      batPasses.length = 0;
+      if (forceBats) {
+        batPasses.push(5, ((t / 12) + 0.48) % 1);
+      } else {
         for (let s = s0 - 1; s <= s0; s++) {
           if (hsh(s * 3.19 + 7) >= 0.62) continue;
           const st = s * SL + hsh(s * 2.41 + 3) * 12, dur = 11;
           const u = (t - st) / dur;
-          if (u >= 0 && u <= 1) passes.push({s, u});
+          if (u >= 0 && u <= 1) batPasses.push(s, u);
         }
       }
-      for (const P of passes) {
-        const dir = forceBats ? 1 : (hsh(P.s * 5.7 + 1) < 0.5 ? 1 : -1);
-        const y0 = forceBats ? 190 : 120 + hsh(P.s * 8.3 + 2) * 150;
-        const xBase = (dir > 0 ? -120 + (W + 240) * P.u : W + 120 - (W + 240) * P.u) - PAN * 0.045 * p;
+      for (let pi = 0; pi < batPasses.length; pi += 2) {
+        const ps = batPasses[pi], pu = batPasses[pi + 1];
+        const dir = forceBats ? 1 : (hsh(ps * 5.7 + 1) < 0.5 ? 1 : -1);
+        const y0 = forceBats ? 190 : 120 + hsh(ps * 8.3 + 2) * 150;
+        const xBase = (dir > 0 ? -120 + (W + 240) * pu : W + 120 - (W + 240) * pu) - PAN * 0.045 * p;
         for (let k = 0; k < 8; k++) {
-          const ox = -dir * k * 28 + (hsh(k * 2.1 + P.s) - 0.5) * 34;
-          const oy = Math.sin(P.u * Math.PI * 2 + k * 0.9) * 18 + (hsh(k * 4.3 + P.s) - 0.5) * 44;
+          const ox = -dir * k * 28 + (hsh(k * 2.1 + ps) - 0.5) * 34;
+          const oy = Math.sin(pu * Math.PI * 2 + k * 0.9) * 18 + (hsh(k * 4.3 + ps) - 0.5) * 44;
           const bx = xBase + ox, by = y0 + oy;
-          const sz = 16 + hsh(k * 6.1 + P.s) * 8;
+          const sz = 16 + hsh(k * 6.1 + ps) * 8;
           const fr = Math.floor(t * (9 + k * 0.5) + k * 1.3) & 3;
           const bank = Math.sin(t * 2.2 + k) * 0.18;
           B.pushRot(bx, by, bank, sz, sz, fr * 0.25, 0, (fr + 1) * 0.25, 1, r, g, b, al * 0.85);
         }
       }
-      spriteCmd(cmds, batTex, f, false);
+      spriteCmd(halloweenTex.batTex, f, false);
       B.em = 0;
       return;
     }
@@ -2866,60 +3155,63 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
       const fr = Math.floor(t * bt.flap + bt.fph) & 3;
       B.pushRot(bx, by, bank, bt.sz, bt.sz, fr * 0.25, 0, (fr + 1) * 0.25, 1, r, g, b, al);
     }
-    spriteCmd(cmds, batTex, f, false);
+    spriteCmd(halloweenTex.batTex, f, false);
     B.em = 0;
   }
 
+  const birdPasses: number[] = [];
   // distant daytime / sunset birds gliding in small V-flocks across the upper sky
-  function emitBirds(cmds: Cmd[], tod: TOD, wx: WeatherState, t: number, p: number) {
-    if (!wildlifeEnabled || Scene.season === 'halloween') return;
+  function emitBirds(tod: TOD, wx: WeatherState, t: number, p: number) {
+    if (!wildlifeEnabled || season === 'halloween') return;
     const vis = sstep(0.06, 0.28, tod.day) * (1 - sstep(0.2, 0.5, wx.rain)) * (1 - wx.storm) * (1 - sstep(0.35, 0.7, wx.snow));
     if (!forceBirds && vis < 0.05) return;
     const SL = 34;
     const s0 = Math.floor(t / SL);
-    const passes: {s: number; u: number}[] = forceBirds ? [{s: 11, u: ((t / 15) + 0.35) % 1}] : [];
-    if (!forceBirds) {
+    birdPasses.length = 0;
+    if (forceBirds) {
+      birdPasses.push(11, ((t / 15) + 0.35) % 1);
+    } else {
       for (let s = s0 - 1; s <= s0; s++) {
         if (hsh(s * 4.13 + 2.7) >= 0.58) continue;
         const st = s * SL + hsh(s * 2.91 + 1) * 14, dur = 14 + hsh(s * 5.2) * 4;
         const u = (t - st) / dur;
-        if (u >= 0 && u <= 1) passes.push({s, u});
+        if (u >= 0 && u <= 1) birdPasses.push(s, u);
       }
     }
-    if (!passes.length) return;
+    if (!birdPasses.length) return;
     const f = B.n;
-    const mix = (a: number, b: number, u: number) => a + (b - a) * u;
     const br = mix(0.28, 0.36, tod.golden), bg = mix(0.36, 0.32, tod.golden), bb = mix(0.48, 0.36, tod.golden);
     const alpha = (forceBirds ? 0.8 : vis) * (1 - wx.overcast * 0.35);
-    for (const P of passes) {
-      const dir = forceBirds ? 1 : (hsh(P.s * 6.3 + 4) < 0.5 ? 1 : -1);
-      const y0 = forceBirds ? 155 : 95 + hsh(P.s * 8.9 + 1) * 170;
-      const xBase = (dir > 0 ? -100 + (W + 200) * P.u : W + 100 - (W + 200) * P.u) - PAN * 0.05 * p;
-      const count = 5 + ((hsh(P.s * 3.7) * 4) | 0);
+    for (let pi = 0; pi < birdPasses.length; pi += 2) {
+      const ps = birdPasses[pi], pu = birdPasses[pi + 1];
+      const dir = forceBirds ? 1 : (hsh(ps * 6.3 + 4) < 0.5 ? 1 : -1);
+      const y0 = forceBirds ? 155 : 95 + hsh(ps * 8.9 + 1) * 170;
+      const xBase = (dir > 0 ? -100 + (W + 200) * pu : W + 100 - (W + 200) * pu) - PAN * 0.05 * p;
+      const count = 5 + ((hsh(ps * 3.7) * 4) | 0);
       for (let k = 0; k < count; k++) {
         const arm = k === 0 ? 0 : (k % 2 === 1 ? 1 : -1) * Math.ceil(k / 2);
-        const ox = -dir * Math.abs(arm) * 26 + (hsh(k * 2.3 + P.s) - 0.5) * 12;
+        const ox = -dir * Math.abs(arm) * 26 + (hsh(k * 2.3 + ps) - 0.5) * 12;
         const oy = arm * 14 + Math.sin(t * 1.4 + k * 0.8) * 5;
         const bx = xBase + ox, by = y0 + oy;
-        const sz = (17 + hsh(k * 5.1 + P.s) * 6) * (k === 0 ? 1.08 : 1);
-        const glide = Math.sin(t * 0.7 + k * 1.9 + P.s) > 0.55;
-        const fr = glide ? 3 : (Math.floor(t * (6.2 + hsh(k + P.s) * 1.6) + k * 1.1) & 3);
+        const sz = (17 + hsh(k * 5.1 + ps) * 6) * (k === 0 ? 1.08 : 1);
+        const glide = Math.sin(t * 0.7 + k * 1.9 + ps) > 0.55;
+        const fr = glide ? 3 : (Math.floor(t * (6.2 + hsh(k + ps) * 1.6) + k * 1.1) & 3);
         const bank = Math.sin(t * 1.4 + k) * 0.1;
         B.pushRot(bx, by, bank, sz, sz, fr * 0.25, 0, (fr + 1) * 0.25, 1, br, bg, bb, alpha * 0.78);
       }
     }
-    spriteCmd(cmds, birdTex, f, false);
+    spriteCmd(birdTex, f, false);
   }
 
+  const BF_PAL_SAKURA: [number, number, number][] = [[1.0, 0.76, 0.86], [1.0, 0.97, 0.92], [0.68, 0.86, 1.0], [1.0, 0.86, 0.66]];
+  const BF_PAL_STD: [number, number, number][] = [[1.0, 0.64, 0.22], [0.46, 0.80, 1.0], [1.0, 0.96, 0.82], [0.98, 0.90, 0.40]];
+
   // colorful daytime butterflies fluttering near meadow flowers
-  function emitButterflies(cmds: Cmd[], tod: TOD, wx: WeatherState, t: number, p: number) {
-    if (!wildlifeEnabled || isWinterLike(Scene.season) || Scene.season === 'halloween') return;
+  function emitButterflies(tod: TOD, wx: WeatherState, t: number, p: number) {
+    if (!wildlifeEnabled || isWinterLike(season) || season === 'halloween') return;
     const vis = sstep(0.22, 0.45, tod.day) * (1 - sstep(0.05, 0.2, wx.rain)) * (1 - wx.storm) * (1 - sstep(1.15, 1.45, wx.windScale)) * (1 - sstep(0.65, 0.92, wx.overcast));
     if (vis < 0.02) return;
-    const sakura = curFlowerMode === 'sakura';
-    const PAL: [number, number, number][] = sakura
-      ? [[1.0, 0.76, 0.86], [1.0, 0.97, 0.92], [0.68, 0.86, 1.0], [1.0, 0.86, 0.66]]
-      : [[1.0, 0.64, 0.22], [0.46, 0.80, 1.0], [1.0, 0.96, 0.82], [0.98, 0.90, 0.40]];
+    const PAL = curFlowerMode === 'sakura' ? BF_PAL_SAKURA : BF_PAL_STD;
     const f = B.n;
     for (const bf of butterflies) {
       const par = parY(bf.y);
@@ -2933,12 +3225,12 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
       const col = PAL[bf.colIdx];
       B.pushRot(x, y, tilt, bf.sz, bf.sz, fr * 0.25, 0, (fr + 1) * 0.25, 1, col[0], col[1], col[2], vis * 0.92);
     }
-    spriteCmd(cmds, butterflyTex, f, false);
+    spriteCmd(butterflyTex, f, false);
   }
 
   // floating dandelion / pollen seeds carried on the breeze
-  function emitDandelionSeeds(cmds: Cmd[], tod: TOD, wx: WeatherState, t: number, p: number) {
-    if (!wildlifeEnabled || isWinterLike(Scene.season)) return;
+  function emitDandelionSeeds(tod: TOD, wx: WeatherState, t: number, p: number) {
+    if (!wildlifeEnabled || isWinterLike(season)) return;
     const vis = sstep(0.15, 0.4, tod.day) * (1 - sstep(0.05, 0.22, wx.rain)) * (1 - wx.storm);
     if (vis < 0.02) return;
     const f = B.n;
@@ -2953,11 +3245,11 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
       const al = vis * (0.48 + 0.36 * (0.5 + 0.5 * Math.sin(t * 1.5 + sd.ph)));
       B.pushRot(x, y, rot, sd.sz, sd.sz, 0, 0, 1, 1, 1.0, 0.98, 0.92, al);
     }
-    spriteCmd(cmds, seedPuffTex, f, false);
+    spriteCmd(seedPuffTex, f, false);
   }
 
   // rustic trail lantern along the dirt path bend (lights up warmly at dusk & night)
-  function emitLantern(cmds: Cmd[], tod: TOD, t: number, p: number) {
+  function emitLantern(tod: TOD, t: number, p: number) {
     const ly = 796;
     const lx = pathX(ly) - pathHW(ly) - 24 - PAN * parY(ly) * p;
     if (lx < -120 || lx > W + 120) return;
@@ -2968,28 +3260,28 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
 
     const fs = B.n;
     B.pushRot(lx + 4, ly + 2, 0, 44, 15, 0, 0, 1, 1, 1, 1, 1, 0.42);
-    spriteCmd(cmds, shadowT, fs, false);
+    spriteCmd(shadowT, fs, false);
 
     if (nightK > 0.04) {
       B.em = 1;
       const fg = B.n;
       B.pushRot(lx, ly + 3, 0, 96, 34, 0, 0, 1, 1, 1.0, 0.66, 0.22, 0.32 * nightK * flick);
-      spriteCmd(cmds, moteTex, fg, true);
+      spriteCmd(moteTex, fg, true);
       B.em = 0;
     }
 
     const fb = B.n;
     B.pushRot(lx, cy, 0, szW, szH, 0, 0, 1, 1, 1, 1, 1, 1);
-    spriteCmd(cmds, lanternTex, fb, false);
+    spriteCmd(lanternTex, fb, false);
 
     if (nightK > 0.04) {
       B.em = 1;
       const fw = B.n;
       B.pushRot(lx, cy, 0, szW, szH, 0, 0, 1, 1, 1.0, 0.95, 0.84, (0.35 + 0.65 * nightK) * flick);
-      spriteCmd(cmds, lanternGlowTex, fw, true);
+      spriteCmd(lanternGlowTex, fw, true);
       const fh = B.n;
       B.pushRot(lx, cy - szH * 0.21, 0, 84, 84, 0, 0, 1, 1, 1.0, 0.68, 0.24, 0.28 * nightK * flick);
-      spriteCmd(cmds, moteTex, fh, true);
+      spriteCmd(moteTex, fh, true);
       B.em = 0;
     }
   }
@@ -3003,7 +3295,7 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
     {tex: fogTexA, y: HOR - 45, h: 230, par: 0.42, spd: 18, wMul: 0.40, alpha: 0.26},
     {tex: fogTexB, y: HOR + 55, h: 290, par: 0.80, spd: 28, wMul: 0.68, alpha: 0.16},
   ];
-  function emitFog(cmds: Cmd[], fog: number, fogCol: [number, number, number], p: number, layer: 0 | 1 | 2 | 3) {
+  function emitFog(fog: number, fogCol: [number, number, number], p: number, layer: 0 | 1 | 2 | 3) {
     const cfg = FOG_LAYERS[layer];
     const a = clamp(fog * cfg.alpha, 0, 0.92);
     if (a < 0.004) return;
@@ -3014,37 +3306,38 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
     const ox = ((shift % tileW) + tileW) % tileW - tileW;
     B.pushRect(ox, cfg.y, tileW, cfg.h, 0, 0, 1, 1, fogCol[0], fogCol[1], fogCol[2], a);
     B.pushRect(ox + tileW, cfg.y, tileW, cfg.h, 0, 0, 1, 1, fogCol[0], fogCol[1], fogCol[2], a);
-    spriteCmd(cmds, cfg.tex, f, false);
+    spriteCmd(cfg.tex, f, false);
     B.em = 0;
   }
 
-  function emitLightning(cmds: Cmd[], wx: WeatherState) {
+  function emitLightning(wx: WeatherState) {
     if (wx.cloudFlash > 0.005) {
       B.em = 1;
       const f = B.n;
       B.pushRot(wx.boltX, HOR * 0.28, 0, 1300, 850, 0, 0, 1, 1, 0.62, 0.78, 1, wx.cloudFlash * 0.42);
       B.pushRot(wx.boltX, HOR * 0.22, 0, 650, 450, 0, 0, 1, 1, 0.8, 0.9, 1, wx.cloudFlash * 0.32);
-      spriteCmd(cmds, moteTex, f, true);
+      spriteCmd(moteTex, f, true);
       B.em = 0;
     }
     if (wx.boltA > 0.01) {
-      updateBolt(wx.boltSeed);
+      const boltTex = getBoltTex(wx.boltSeed);
       B.em = 1;
       const f = B.n;
       const bh = HOR + 40;
       const bw = 512 * (bh / 720);
       B.pushRect(wx.boltX - bw * 0.5, -20, bw, bh, 0, 0, 1, 1, 1, 1, 1, Math.min(1, wx.boltA * 1.15));
-      spriteCmd(cmds, boltTex, f, true);
+      spriteCmd(boltTex, f, true);
       B.em = 0;
     }
   }
 
-  function emitSantaSleigh(cmds: Cmd[], tod: TOD, ov: number, t: number, p: number) {
-    if (Scene.season !== 'christmas') return;
+  const santaPasses: number[] = [];
+  function emitSantaSleigh(tod: TOD, ov: number, t: number, p: number) {
+    if (season !== 'christmas' || !christmasTex) return;
     const SL = 42;
-    const passes: {u: number; s: number; dir: number; yBase: number; tiltSpan: number; scale: number}[] = [];
+    santaPasses.length = 0;
     if (forceSanta) {
-      passes.push({u: ((t / 18) + 0.42) % 1, s: 7, dir: 1, yBase: 165, tiltSpan: -24, scale: 0.33});
+      santaPasses.push(((t / 18) + 0.42) % 1, 7, 1, 165, -24, 0.33);
     } else {
       const s0 = Math.floor(t / SL);
       for (let s = s0 - 1; s <= s0; s++) {
@@ -3057,79 +3350,75 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
         const yBase = 115 + hsh(s * 9.41 + 3) * 145;
         const tiltSpan = (hsh(s * 11.3 + 4) - 0.5) * 70;
         const scale = 0.28 + hsh(s * 13.7 + 1) * 0.08;
-        passes.push({u, s, dir, yBase, tiltSpan, scale});
+        santaPasses.push(u, s, dir, yBase, tiltSpan, scale);
       }
     }
-    if (!passes.length) return;
+    if (!santaPasses.length) return;
 
-    const mix = (a: number, b: number, u: number) => a + (b - a) * u;
     const ovFade = 1 - ov * 0.35;
     B.em = 1;
-    for (const P of passes) {
-      const x0 = P.dir > 0 ? -220 : W + 220, x1 = P.dir > 0 ? W + 220 : -220;
-      const arcAt = (uu: number) => -34 * Math.sin(Math.PI * uu) + P.tiltSpan * (uu - 0.5);
-      const posAt = (uu: number): [number, number] => [
-        x0 + (x1 - x0) * uu - PAN * 0.045 * p,
-        P.yBase + arcAt(uu) + 2.6 * Math.sin(t * 4.6 + P.s * 2.1 + uu * 4),
-      ];
-      const [cx, cy] = posAt(P.u);
-      const dydu = -34 * Math.PI * Math.cos(Math.PI * P.u) + P.tiltSpan;
-      const ang = Math.atan2(dydu, Math.abs(x1 - x0)) * P.dir;
+    for (let pi = 0; pi < santaPasses.length; pi += 6) {
+      const pu = santaPasses[pi], ps = santaPasses[pi + 1], pdir = santaPasses[pi + 2];
+      const pyBase = santaPasses[pi + 3], ptiltSpan = santaPasses[pi + 4], pscale = santaPasses[pi + 5];
+      const x0 = pdir > 0 ? -220 : W + 220, x1 = pdir > 0 ? W + 220 : -220;
+      const pxShift = -PAN * 0.045 * p;
+      const cx = x0 + (x1 - x0) * pu + pxShift;
+      const cy = pyBase - 34 * Math.sin(Math.PI * pu) + ptiltSpan * (pu - 0.5) + 2.6 * Math.sin(t * 4.6 + ps * 2.1 + pu * 4);
+      const dydu = -34 * Math.PI * Math.cos(Math.PI * pu) + ptiltSpan;
+      const ang = Math.atan2(dydu, Math.abs(x1 - x0)) * pdir;
       const cs = Math.cos(ang), sn = Math.sin(ang);
-      const w = 512 * P.scale, h = 128 * P.scale;
-      const edgeA = sstep(0, 0.06, P.u) * (1 - sstep(0.94, 1, P.u));
+      const w = 512 * pscale, h = 128 * pscale;
+      const edgeA = sstep(0, 0.06, pu) * (1 - sstep(0.94, 1, pu));
       const vis = edgeA * ovFade;
       if (vis < 0.01) continue;
-
-      const toWorld = (nx: number, ny: number): [number, number] => {
-        const lx = nx * w * P.dir, ly = ny * h;
-        return [cx + cs * lx - sn * ly, cy + sn * lx + cs * ly];
-      };
 
       // 1. golden stardust trail behind the sleigh runners
       const glowK = 0.28 + 0.72 * (1 - tod.day * 0.78);
       const ft = B.n;
+      const rxOff = -0.38 * w * pdir, ryOff = 0.22 * h;
       for (let k = 0; k < 26; k++) {
-        const ut = P.u - k * 0.0085;
+        const ut = pu - k * 0.0085;
         if (ut < 0) continue;
-        const [tx0, ty0] = posAt(ut);
-        const rx = -0.38 * w * P.dir, ry = 0.22 * h;
-        const sx = tx0 + cs * rx - sn * ry + (hsh(k * 3.1 + P.s) - 0.5) * (6 + k * 0.65);
-        const sy = ty0 + sn * rx + cs * ry + k * 0.9 + Math.sin(t * 5.2 + k * 0.7) * 2.4;
+        const tx0 = x0 + (x1 - x0) * ut + pxShift;
+        const ty0 = pyBase - 34 * Math.sin(Math.PI * ut) + ptiltSpan * (ut - 0.5) + 2.6 * Math.sin(t * 4.6 + ps * 2.1 + ut * 4);
+        const sx = tx0 + cs * rxOff - sn * ryOff + (hsh(k * 3.1 + ps) - 0.5) * (6 + k * 0.65);
+        const sy = ty0 + sn * rxOff + cs * ryOff + k * 0.9 + Math.sin(t * 5.2 + k * 0.7) * 2.4;
         const fade = (1 - k / 26) * (0.45 + 0.55 * Math.sin(t * 7.5 + k * 1.9) * 0.5 + 0.27);
-        const sz = (10 - k * 0.24) * (P.scale / 0.32);
+        const sz = (10 - k * 0.24) * (pscale / 0.32);
         const warm = k % 2 === 0;
         B.pushRot(sx, sy, 0, sz, sz, 0, 0, 1, 1, 1.0, warm ? 0.88 : 0.96, warm ? 0.50 : 0.84, fade * glowK * vis * 0.72);
       }
-      spriteCmd(cmds, moteTex, ft, true);
+      spriteCmd(moteTex, ft, true);
 
       // 2. subtle moonlit halo behind the sleigh so the dark silhouette stands out at night
       const nightA = 1 - tod.day * 0.85;
       if (nightA > 0.05) {
         const fb = B.n;
         B.pushRot(cx, cy, ang, w * 1.3, h * 2.2, 0, 0, 1, 1, 0.78, 0.88, 1.0, 0.14 * nightA * vis);
-        spriteCmd(cmds, moteTex, fb, true);
+        spriteCmd(moteTex, fb, true);
       }
 
       // 3. sleigh + reindeer team silhouette
       const fs = B.n;
       const sr = mix(0.22, 0.06, tod.night), sgCol = mix(0.32, 0.09, tod.night), sb = mix(0.46, 0.16, tod.night);
       const sa = mix(0.74, 0.94, tod.night) * vis;
-      const u0 = P.dir > 0 ? 0 : 1, u1 = P.dir > 0 ? 1 : 0;
+      const u0 = pdir > 0 ? 0 : 1, u1 = pdir > 0 ? 1 : 0;
       B.pushRot(cx, cy, ang, w, h, u0, 0, u1, 1, sr, sgCol, sb, sa);
-      spriteCmd(cmds, sleighTex, fs, false);
+      spriteCmd(christmasTex.sleighTex, fs, false);
 
       // 4. sleigh warm lantern + Rudolph's glowing red nose
       const fl = B.n;
-      const [lx, ly] = toWorld(-0.223, -0.031);
-      const [rx, ry] = toWorld(0.4251, -0.1758);
-      const rudPulse = 0.82 + 0.18 * Math.sin(t * 6.5 + P.s);
-      const scK = P.scale / 0.32;
+      const lxLocal = -0.223 * w * pdir, lyLocal = -0.031 * h;
+      const lx = cx + cs * lxLocal - sn * lyLocal, ly = cy + sn * lxLocal + cs * lyLocal;
+      const rxLocal = 0.4251 * w * pdir, ryLocal = -0.1758 * h;
+      const rx = cx + cs * rxLocal - sn * ryLocal, ry = cy + sn * rxLocal + cs * ryLocal;
+      const rudPulse = 0.82 + 0.18 * Math.sin(t * 6.5 + ps);
+      const scK = pscale / 0.32;
       B.pushRot(lx, ly, 0, 16 * scK, 16 * scK, 0, 0, 1, 1, 1.0, 0.82, 0.42, 0.42 * glowK * vis);
       B.pushRot(lx, ly, 0, 5 * scK, 5 * scK, 0, 0, 1, 1, 1.0, 0.95, 0.78, 0.88 * glowK * vis);
       B.pushRot(rx, ry, 0, 20 * scK, 20 * scK, 0, 0, 1, 1, 1.0, 0.16, 0.14, 0.68 * glowK * rudPulse * vis);
       B.pushRot(rx, ry, 0, 6.5 * scK, 6.5 * scK, 0, 0, 1, 1, 1.0, 0.48, 0.40, 0.98 * rudPulse * vis);
-      spriteCmd(cmds, moteTex, fl, true);
+      spriteCmd(moteTex, fl, true);
     }
     B.em = 0;
   }
@@ -3143,21 +3432,25 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
     [[0.82, 0.58, 1.0], [0.96, 0.94, 1.0]], // lavender violet -> pearl
     [[1.0, 0.46, 0.38], [1.0, 0.84, 0.42]], // ruby coral -> gold
   ];
-  function emitFireworks(cmds: Cmd[], tod: TOD, ov: number, wx: WeatherState, t: number, p: number) {
-    if (Scene.season !== 'newyear' && !forceFireworks) return;
+  const fwMotes: number[] = [];
+  const fwStreaks: number[] = [];
+  const fwStars: number[] = [];
+  const fwGlints: number[] = [];
+
+  function emitFireworks(tod: TOD, ov: number, wx: WeatherState, t: number, p: number) {
+    if (season !== 'newyear' && !forceFireworks) return;
     const vis = (forceFireworks ? 1 : sstep(4.5, -2.5, tod.el)) * (1 - ov * 0.45);
     if (vis < 0.01) return;
 
     const finale = forceFinale || isNewYearMidnightWindow();
     const SL = finale ? 2.4 : 3.6;
     const s0 = Math.floor(t / SL);
-    const motes: {x: number; y: number; w: number; h: number; c: RGB3; a: number}[] = [];
-    const streaks: {x: number; y: number; ang: number; w: number; h: number; c: RGB3; a: number}[] = [];
-    const starsQ: {x: number; y: number; sz: number; c: RGB3; a: number}[] = [];
-    const glints: {x: number; y: number; sz: number; c: RGB3; a: number}[] = [];
+    fwMotes.length = 0;
+    fwStreaks.length = 0;
+    fwStars.length = 0;
+    fwGlints.length = 0;
     const skyShift = -PAN * 0.05 * p;
     const windCarry = 16 * wx.windScale;
-    const mix = (a: number, b: number, u: number) => a + (b - a) * u;
 
     for (let s = s0 - 2; s <= s0; s++) {
       if (!finale && hsh(s * 1.79 + 2.3) < 0.14) continue;
@@ -3197,26 +3490,23 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
         if (age < riseDur) {
           const u = age / riseDur;
           const arcBias = (hsh(id * 19.3 + 8) - 0.5) * 28;
-          const posAt = (uu: number): [number, number] => {
-            const e = 1 - Math.pow(1 - uu, 2.15);
-            return [
-              xStart + dxLaunch * uu + Math.sin(uu * Math.PI) * arcBias + skyShift,
-              (HOR + 18) + (by - (HOR + 18)) * e,
-            ];
-          };
-          const [rx, ry] = posAt(u);
+          const e = 1 - Math.pow(1 - u, 2.15);
+          const rx = xStart + dxLaunch * u + Math.sin(u * Math.PI) * arcBias + skyShift;
+          const ry = (HOR + 18) + (by - (HOR + 18)) * e;
           const fadeIn = sstep(0, 0.08, u);
           const ha = fadeIn * vis;
-          motes.push({x: rx, y: ry, w: 30, h: 30, c: c0, a: 0.42 * ha});
-          starsQ.push({x: rx, y: ry, sz: 9.5, c: [1.0, 0.97, 0.88], a: 0.95 * ha});
+          fwMotes.push(rx, ry, 30, 30, c0[0], c0[1], c0[2], 0.42 * ha);
+          fwStars.push(rx, ry, 9.5, 1.0, 0.97, 0.88, 0.95 * ha);
           for (let k = 1; k <= 12; k++) {
             const ut = u - k * 0.022;
             if (ut <= 0) continue;
-            const [tx, ty] = posAt(ut);
+            const et = 1 - Math.pow(1 - ut, 2.15);
+            const tx = xStart + dxLaunch * ut + Math.sin(ut * Math.PI) * arcBias + skyShift;
+            const ty = (HOR + 18) + (by - (HOR + 18)) * et;
             const jx = (hsh(k * 4.7 + id) - 0.5) * (2 + k * 0.7);
             const jy = k * 1.1;
             const ta = (1 - k / 13) * fadeIn * vis * 0.78;
-            starsQ.push({x: tx + jx, y: ty + jy, sz: Math.max(2.2, 6.2 - k * 0.34), c: [1.0, 0.86, 0.52], a: ta});
+            fwStars.push(tx + jx, ty + jy, Math.max(2.2, 6.2 - k * 0.34), 1.0, 0.86, 0.52, ta);
           }
           continue;
         }
@@ -3227,8 +3517,8 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
         const scale = (0.85 + hsh(id * 21.1 + 3) * 0.38) * (kind === 2 ? 1.12 : 1.0);
         const flashEnv = Math.exp(-bAge * 5.6) * sstep(0, 0.025, bAge);
         if (flashEnv > 0.008) {
-          motes.push({x: burstX, y: by, w: 720 * scale, h: 720 * scale, c: c0, a: 0.16 * flashEnv * vis});
-          motes.push({x: burstX, y: by, w: 230 * scale, h: 230 * scale, c: [1.0, 0.98, 0.90], a: 0.65 * flashEnv * vis});
+          fwMotes.push(burstX, by, 720 * scale, 720 * scale, c0[0], c0[1], c0[2], 0.16 * flashEnv * vis);
+          fwMotes.push(burstX, by, 230 * scale, 230 * scale, 1.0, 0.98, 0.90, 0.65 * flashEnv * vis);
         }
 
         const drag = kind === 2 ? 1.32 : 1.68;
@@ -3239,14 +3529,11 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
         const tiltA = (hsh(id * 23.7 + 4) - 0.5) * 0.9;
         const tiltB = 0.36 + hsh(id * 25.1 + 9) * 0.38;
         const goldenAngle = 2.3999632;
-
-        const sparkAt = (vx: number, vy: number, tau: number): [number, number] => {
-          const df = (1 - Math.exp(-drag * tau)) / drag;
-          return [
-            burstX + vx * df + windCarry * tau * tau * 0.45,
-            by + vy * df + 0.5 * grav * tau * tau,
-          ];
-        };
+        const df = (1 - Math.exp(-drag * bAge)) / drag;
+        const tauPrev = Math.max(0, bAge - dtTrail);
+        const dfPrev = (1 - Math.exp(-drag * tauPrev)) / drag;
+        const windDx = windCarry * bAge * bAge * 0.45, gravDy = 0.5 * grav * bAge * bAge;
+        const windDxPrev = windCarry * tauPrev * tauPrev * 0.45, gravDyPrev = 0.5 * grav * tauPrev * tauPrev;
 
         for (let k = 0; k < count; k++) {
           const sh = id * 101 + k * 3.7;
@@ -3291,11 +3578,10 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
           const depthScale = 1 + 0.16 * dirZ;
           const vx = dirX * baseV * spdMul * depthScale;
           const vy = dirY * baseV * spdMul * depthScale;
-          const [sx, sy] = sparkAt(vx, vy, bAge);
+          const sx = burstX + vx * df + windDx, sy = by + vy * df + gravDy;
           if (sx < -80 || sx > W + 80 || sy > HOR + 25) continue;
 
-          const tauPrev = Math.max(0, bAge - dtTrail);
-          const [sx0, sy0] = sparkAt(vx, vy, tauPrev);
+          const sx0 = burstX + vx * dfPrev + windDxPrev, sy0 = by + vy * dfPrev + gravDyPrev;
           const fade = Math.pow(1 - bu, kind === 2 ? 1.15 : 1.45) * sstep(0, 0.04, bu);
           const twinkle = (kind === 4 || bu > 0.55)
             ? (0.35 + 0.65 * Math.pow(0.5 + 0.5 * Math.sin(t * (14 + hsh(sh + 5) * 14) + sh), 1.6))
@@ -3305,63 +3591,57 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
           if (al < 0.015) continue;
 
           const colMix = sstep(0.18, 0.82, bu);
-          const col: RGB3 = [
-            mix(col0[0], col1[0], colMix),
-            mix(col0[1], col1[1], colMix),
-            mix(col0[2], col1[2], colMix),
-          ];
+          const cr = mix(col0[0], col1[0], colMix);
+          const cg = mix(col0[1], col1[1], colMix);
+          const cb = mix(col0[2], col1[2], colMix);
 
           const dx = sx - sx0, dy = sy - sy0;
           const tLen = Math.hypot(dx, dy);
           if (tLen > 1.5) {
-            streaks.push({
-              x: (sx + sx0) * 0.5,
-              y: (sy + sy0) * 0.5,
-              ang: Math.atan2(dy, dx),
-              w: Math.max(5, tLen * 1.18),
-              h: (kind === 2 ? 4.2 : 3.2) * depthScale,
-              c: col,
-              a: al * (kind === 2 ? 0.85 : 0.72),
-            });
+            fwStreaks.push(
+              (sx + sx0) * 0.5, (sy + sy0) * 0.5, Math.atan2(dy, dx),
+              Math.max(5, tLen * 1.18), (kind === 2 ? 4.2 : 3.2) * depthScale,
+              cr, cg, cb, al * (kind === 2 ? 0.85 : 0.72),
+            );
           }
 
           const headSz = (kind === 2 ? 5.2 : 6.4) * depthScale * (1 - 0.3 * bu);
-          starsQ.push({x: sx, y: sy, sz: headSz, c: [mix(1.0, col[0], 0.35), mix(1.0, col[1], 0.35), mix(1.0, col[2], 0.35)], a: al});
+          fwStars.push(sx, sy, headSz, mix(1.0, cr, 0.35), mix(1.0, cg, 0.35), mix(1.0, cb, 0.35), al);
           if (kind === 4 && bu > 0.15) {
-            glints.push({x: sx, y: sy, sz: headSz * 3.1, c: col, a: al * 0.75});
+            fwGlints.push(sx, sy, headSz * 3.1, cr, cg, cb, al * 0.75);
           } else if (k % 3 === 0) {
-            motes.push({x: sx, y: sy, w: headSz * 3.2, h: headSz * 3.2, c: col, a: al * 0.24});
+            fwMotes.push(sx, sy, headSz * 3.2, headSz * 3.2, cr, cg, cb, al * 0.24);
           }
         }
       }
     }
 
-    if (!motes.length && !streaks.length && !starsQ.length && !glints.length) return;
+    if (!fwMotes.length && !fwStreaks.length && !fwStars.length && !fwGlints.length) return;
     B.em = 1;
-    if (motes.length) {
+    if (fwMotes.length) {
       const f = B.n;
-      for (const q of motes) B.pushRot(q.x, q.y, 0, q.w, q.h, 0, 0, 1, 1, q.c[0], q.c[1], q.c[2], q.a);
-      spriteCmd(cmds, moteTex, f, true);
+      for (let i = 0; i < fwMotes.length; i += 8) B.pushRot(fwMotes[i], fwMotes[i + 1], 0, fwMotes[i + 2], fwMotes[i + 3], 0, 0, 1, 1, fwMotes[i + 4], fwMotes[i + 5], fwMotes[i + 6], fwMotes[i + 7]);
+      spriteCmd(moteTex, f, true);
     }
-    if (streaks.length) {
+    if (fwStreaks.length) {
       const f = B.n;
-      for (const q of streaks) B.pushRot(q.x, q.y, q.ang, q.w, q.h, 0, 0, 1, 1, q.c[0], q.c[1], q.c[2], q.a);
-      spriteCmd(cmds, streakTex, f, true);
+      for (let i = 0; i < fwStreaks.length; i += 9) B.pushRot(fwStreaks[i], fwStreaks[i + 1], fwStreaks[i + 2], fwStreaks[i + 3], fwStreaks[i + 4], 0, 0, 1, 1, fwStreaks[i + 5], fwStreaks[i + 6], fwStreaks[i + 7], fwStreaks[i + 8]);
+      spriteCmd(streakTex, f, true);
     }
-    if (starsQ.length) {
+    if (fwStars.length) {
       const f = B.n;
-      for (const q of starsQ) B.pushRot(q.x, q.y, 0, q.sz, q.sz, 0, 0, 1, 1, q.c[0], q.c[1], q.c[2], q.a);
-      spriteCmd(cmds, starPointTex, f, true);
+      for (let i = 0; i < fwStars.length; i += 7) B.pushRot(fwStars[i], fwStars[i + 1], 0, fwStars[i + 2], fwStars[i + 2], 0, 0, 1, 1, fwStars[i + 3], fwStars[i + 4], fwStars[i + 5], fwStars[i + 6]);
+      spriteCmd(starPointTex, f, true);
     }
-    if (glints.length) {
+    if (fwGlints.length) {
       const f = B.n;
-      for (const q of glints) B.pushRot(q.x, q.y, 0, q.sz, q.sz, 0, 0, 1, 1, q.c[0], q.c[1], q.c[2], q.a);
-      spriteCmd(cmds, starGlintTex, f, true);
+      for (let i = 0; i < fwGlints.length; i += 7) B.pushRot(fwGlints[i], fwGlints[i + 1], 0, fwGlints[i + 2], fwGlints[i + 2], 0, 0, 1, 1, fwGlints[i + 3], fwGlints[i + 4], fwGlints[i + 5], fwGlints[i + 6]);
+      spriteCmd(starGlintTex, f, true);
     }
     B.em = 0;
   }
 
-  function emitRain(cmds: Cmd[], wx: WeatherState, tod: TOD, t: number, p: number, depth: 0 | 1 | 2, ang: number) {
+  function emitRain(wx: WeatherState, tod: TOD, t: number, p: number, depth: 0 | 1 | 2, ang: number) {
     if (wx.rain < 0.01) return;
     B.em = 1;
     const f = B.n;
@@ -3379,11 +3659,11 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
       const a = d.a * wx.rain;
       B.pushRot(x, y, ang, d.w, len, 0, 0, 1, 1, rCol, gCol, bCol, a);
     }
-    spriteCmd(cmds, rainTex, f, true);
+    spriteCmd(rainTex, f, true);
     B.em = 0;
   }
 
-  function emitSplashes(cmds: Cmd[], wx: WeatherState, tod: TOD, t: number, p: number) {
+  function emitSplashes(wx: WeatherState, tod: TOD, t: number, p: number) {
     if (wx.rain < 0.05) return;
     B.em = 1;
     const f = B.n;
@@ -3399,16 +3679,15 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
       const a = wx.rain * Math.sin(Math.PI * v) * (0.28 + 0.35 * k) * lit;
       B.pushRot(px, sp.y, 0, 28 * sc, 14 * sc, 0, 0, 1, 1, 0.85, 0.92, 1, a);
     }
-    spriteCmd(cmds, splashTex, f, true);
+    spriteCmd(splashTex, f, true);
     B.em = 0;
   }
 
-  function emitSnow(cmds: Cmd[], wx: WeatherState, tod: TOD, t: number, p: number, depth: 0 | 1 | 2) {
+  function emitSnow(wx: WeatherState, tod: TOD, t: number, p: number, depth: 0 | 1 | 2) {
     if (wx.snow < 0.01) return;
     B.em = 1;
     const f = B.n;
     const par = depth === 0 ? 0.22 : depth === 1 ? 0.62 : 1.15;
-    const mix = (a: number, b: number, u: number) => a + (b - a) * u;
     const moonB = tod.moonA * tod.moonIllum;
     const nr = mix(0.36, 0.56, moonB) + wx.flash * 0.45;
     const ng = mix(0.46, 0.66, moonB) + wx.flash * 0.45;
@@ -3426,61 +3705,91 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
       y = ((y + 40) % spanY + spanY) % spanY - 40;
       B.pushRot(x, y, 0, fl.sz, fl.sz, 0, 0, 1, 1, sr, sg, sb, fl.a * wx.snow);
     }
-    spriteCmd(cmds, snowTex, f, false);
+    spriteCmd(snowTex, f, false);
     B.em = 0;
   }
 
+  const effTod: TOD = {
+    hour: 12, secs: 0, el: 0,
+    day: 1, night: 0, warm: 0, golden: 0,
+    stars: 0, fireflies: 0, meteors: 0,
+    tint: [1, 1, 1], desat: 0, lift: [0, 0, 0],
+    skyA: 0, skyTop: [0, 0, 0], skyMid: [0, 0, 0], skyHor: [0, 0, 0],
+    sunX: 0, sunY: 0, sunA: 1, sunVis: 1, sunCol: [1, 1, 1],
+    moonX: 0, moonY: 0, moonA: 0, moonPhase: 0, moonIllum: 0,
+    fog: 0, fogCol: [0, 0, 0],
+  };
+  const _ovNightTop: RGB3 = [0, 0, 0], _ovNightMid: RGB3 = [0, 0, 0], _ovNightHor: RGB3 = [0, 0, 0];
+  const _ovDayTop: RGB3 = [0, 0, 0], _ovDayMid: RGB3 = [0, 0, 0], _ovDayHor: RGB3 = [0, 0, 0];
+  const _skyOvTop: RGB3 = [0, 0, 0], _skyOvMid: RGB3 = [0, 0, 0], _skyOvHor: RGB3 = [0, 0, 0];
+  const _ovFogDay: RGB3 = [0, 0, 0], _ovFogCol: RGB3 = [0, 0, 0], _ovCol: RGB3 = [0, 0, 0];
+  const _cOvBaseTop: RGB3 = [0.22, 0.27, 0.34], _cOvBaseMid: RGB3 = [0.36, 0.42, 0.49], _cOvBaseHor: RGB3 = [0.50, 0.56, 0.62];
+  const _cOvSnowTop: RGB3 = [0.38, 0.44, 0.52], _cOvSnowMid: RGB3 = [0.52, 0.57, 0.64], _cOvSnowHor: RGB3 = [0.64, 0.69, 0.75];
+  const _cOvDarkTop: RGB3 = [0.12, 0.15, 0.22], _cOvDarkMid: RGB3 = [0.22, 0.26, 0.34], _cOvDarkHor: RGB3 = [0.32, 0.37, 0.45];
+  const _cFogDayA: RGB3 = [0.46, 0.52, 0.58], _cFogDayB: RGB3 = [0.24, 0.30, 0.38], _cFogNight: RGB3 = [0.10, 0.15, 0.25];
+  const _cCloudDay: RGB3 = [0.52, 0.57, 0.64], _cCloudNight: RGB3 = [0, 0, 0];
+
   function render(t: number) {
     const baseTod = timeOfDay();
-    const wx = weatherAt(t, baseTod, Scene.season);
-    const mix = (a: number, b: number, u: number) => a + (b - a) * u;
-    const mix3 = (a: [number, number, number], b: [number, number, number], u: number): [number, number, number] =>
-      [mix(a[0], b[0], u), mix(a[1], b[1], u), mix(a[2], b[2], u)];
+    const wx = weatherAt(t, baseTod, season);
 
     const ov = wx.overcast;
     const skyOv = wx.kind === 'fog' ? ov * 0.35 : ov;
     const moonSkyGlow = baseTod.moonA * baseTod.moonIllum * baseTod.night;
-    const ovNightTop: [number, number, number] = [0.07 + 0.03 * moonSkyGlow, 0.11 + 0.04 * moonSkyGlow, 0.20 + 0.06 * moonSkyGlow];
-    const ovNightMid: [number, number, number] = [0.11 + 0.04 * moonSkyGlow, 0.16 + 0.05 * moonSkyGlow, 0.27 + 0.08 * moonSkyGlow];
-    const ovNightHor: [number, number, number] = [0.16 + 0.05 * moonSkyGlow, 0.22 + 0.06 * moonSkyGlow, 0.35 + 0.09 * moonSkyGlow];
-    const ovDayTop = mix3([0.22, 0.27, 0.34], wx.snow > 0.3 ? [0.38, 0.44, 0.52] : [0.12, 0.15, 0.22], Math.max(wx.storm, wx.snow));
-    const ovDayMid = mix3([0.36, 0.42, 0.49], wx.snow > 0.3 ? [0.52, 0.57, 0.64] : [0.22, 0.26, 0.34], Math.max(wx.storm, wx.snow));
-    const ovDayHor = mix3([0.50, 0.56, 0.62], wx.snow > 0.3 ? [0.64, 0.69, 0.75] : [0.32, 0.37, 0.45], Math.max(wx.storm, wx.snow));
+    _ovNightTop[0] = 0.07 + 0.03 * moonSkyGlow; _ovNightTop[1] = 0.11 + 0.04 * moonSkyGlow; _ovNightTop[2] = 0.20 + 0.06 * moonSkyGlow;
+    _ovNightMid[0] = 0.11 + 0.04 * moonSkyGlow; _ovNightMid[1] = 0.16 + 0.05 * moonSkyGlow; _ovNightMid[2] = 0.27 + 0.08 * moonSkyGlow;
+    _ovNightHor[0] = 0.16 + 0.05 * moonSkyGlow; _ovNightHor[1] = 0.22 + 0.06 * moonSkyGlow; _ovNightHor[2] = 0.35 + 0.09 * moonSkyGlow;
+    const stMix = Math.max(wx.storm, wx.snow);
+    const snowing = wx.snow > 0.3;
+    mix3Into(_ovDayTop, _cOvBaseTop, snowing ? _cOvSnowTop : _cOvDarkTop, stMix);
+    mix3Into(_ovDayMid, _cOvBaseMid, snowing ? _cOvSnowMid : _cOvDarkMid, stMix);
+    mix3Into(_ovDayHor, _cOvBaseHor, snowing ? _cOvSnowHor : _cOvDarkHor, stMix);
 
-    const skyOvTop = mix3(ovDayTop, ovNightTop, baseTod.night);
-    const skyOvMid = mix3(ovDayMid, ovNightMid, baseTod.night);
-    const skyOvHor = mix3(ovDayHor, ovNightHor, baseTod.night);
+    mix3Into(_skyOvTop, _ovDayTop, _ovNightTop, baseTod.night);
+    mix3Into(_skyOvMid, _ovDayMid, _ovNightMid, baseTod.night);
+    mix3Into(_skyOvHor, _ovDayHor, _ovNightHor, baseTod.night);
 
     const tintMul = 1 - ov * 0.32 * (1 - baseTod.night * 0.72);
-    const effTint: [number, number, number] = [baseTod.tint[0] * tintMul, baseTod.tint[1] * tintMul, baseTod.tint[2] * tintMul];
-    const effFog = hasFogOverride() ? baseTod.fog : clamp(Math.max(baseTod.fog, wx.fogBoost) + wx.fogBoost * 0.18, 0, 1);
-    const ovFogDay = mix3([0.46, 0.52, 0.58], [0.24, 0.30, 0.38], wx.storm);
-    const ovFogCol = mix3(ovFogDay, [0.10, 0.15, 0.25], baseTod.night);
-    const baseFogCol = mix3(baseTod.fogCol, ovFogCol, ov * 0.72);
-    const effFogCol: [number, number, number] = [
-      clamp(baseFogCol[0] + wx.flash * 0.06),
-      clamp(baseFogCol[1] + wx.flash * 0.08),
-      clamp(baseFogCol[2] + wx.flash * 0.12),
-    ];
+    effTod.tint[0] = baseTod.tint[0] * tintMul;
+    effTod.tint[1] = baseTod.tint[1] * tintMul;
+    effTod.tint[2] = baseTod.tint[2] * tintMul;
 
-    const tod: TOD = {
-      ...baseTod,
-      golden: baseTod.golden * (1 - ov * 0.85),
-      tint: effTint,
-      desat: Math.max(baseTod.desat, ov * 0.45),
-      skyA: Math.max(baseTod.skyA, ov * 0.94),
-      skyTop: mix3(baseTod.skyTop, skyOvTop, ov * 0.85),
-      skyMid: mix3(baseTod.skyMid, skyOvMid, ov * 0.85),
-      skyHor: mix3(baseTod.skyHor, skyOvHor, ov * 0.85),
-      sunA: baseTod.sunA * (1 - ov),
-      sunVis: baseTod.sunVis * (1 - ov),
-      stars: baseTod.stars * clamp(Math.pow(1 - skyOv * 0.88, 0.7), 0, 1),
-      meteors: baseTod.meteors * (1 - skyOv),
-      moonA: baseTod.moonA * (1 - skyOv * 0.58),
-      fireflies: baseTod.fireflies * (1 - wx.rain),
-      fog: effFog,
-      fogCol: effFogCol,
-    };
+    const effFog = hasFogOverride() ? baseTod.fog : clamp(Math.max(baseTod.fog, wx.fogBoost) + wx.fogBoost * 0.18, 0, 1);
+    mix3Into(_ovFogDay, _cFogDayA, _cFogDayB, wx.storm);
+    mix3Into(_ovFogCol, _ovFogDay, _cFogNight, baseTod.night);
+    mix3Into(effTod.fogCol, baseTod.fogCol, _ovFogCol, ov * 0.72);
+    effTod.fogCol[0] = clamp(effTod.fogCol[0] + wx.flash * 0.06);
+    effTod.fogCol[1] = clamp(effTod.fogCol[1] + wx.flash * 0.08);
+    effTod.fogCol[2] = clamp(effTod.fogCol[2] + wx.flash * 0.12);
+
+    effTod.hour = baseTod.hour;
+    effTod.secs = baseTod.secs;
+    effTod.el = baseTod.el;
+    effTod.day = baseTod.day;
+    effTod.night = baseTod.night;
+    effTod.warm = baseTod.warm;
+    effTod.golden = baseTod.golden * (1 - ov * 0.85);
+    effTod.desat = Math.max(baseTod.desat, ov * 0.45);
+    effTod.lift[0] = baseTod.lift[0]; effTod.lift[1] = baseTod.lift[1]; effTod.lift[2] = baseTod.lift[2];
+    effTod.skyA = Math.max(baseTod.skyA, ov * 0.94);
+    mix3Into(effTod.skyTop, baseTod.skyTop, _skyOvTop, ov * 0.85);
+    mix3Into(effTod.skyMid, baseTod.skyMid, _skyOvMid, ov * 0.85);
+    mix3Into(effTod.skyHor, baseTod.skyHor, _skyOvHor, ov * 0.85);
+    effTod.sunX = baseTod.sunX;
+    effTod.sunY = baseTod.sunY;
+    effTod.sunA = baseTod.sunA * (1 - ov);
+    effTod.sunVis = baseTod.sunVis * (1 - ov);
+    effTod.sunCol[0] = baseTod.sunCol[0]; effTod.sunCol[1] = baseTod.sunCol[1]; effTod.sunCol[2] = baseTod.sunCol[2];
+    effTod.stars = baseTod.stars * clamp(Math.pow(1 - skyOv * 0.88, 0.7), 0, 1);
+    effTod.meteors = baseTod.meteors * (1 - skyOv);
+    effTod.moonX = baseTod.moonX;
+    effTod.moonY = baseTod.moonY;
+    effTod.moonA = baseTod.moonA * (1 - skyOv * 0.58);
+    effTod.moonPhase = baseTod.moonPhase;
+    effTod.moonIllum = baseTod.moonIllum;
+    effTod.fireflies = baseTod.fireflies * (1 - wx.rain);
+    effTod.fog = effFog;
+    const tod = effTod;
 
     const cam = camera(t);
     const p = cam.p, z = cam.z, tm = modT(t);
@@ -3506,18 +3815,22 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
     const skyX = -PAN * 0.03 * p;
     const sunX = (tod.sunX + skyX - W * 0.5) * z + W * 0.5;
     const sunY = (tod.sunY - H * 0.62) * z + H * 0.62;
-    const band = bandAt(t);
-    setGlobals(t, p, z, band ? band.cx : 0, band ? band.a * tod.day * (1 - ov * 0.85) : 0, sunX, sunY, tod, wx);
+    const hasBand = calcBandAt(t);
+    setGlobals(t, p, z, hasBand ? bandCxOut : 0, hasBand ? bandAOut * tod.day * (1 - ov * 0.85) : 0, sunX, sunY, tod, wx);
 
     B.n = 0;
+    cmdLen = 0;
     const shadowK = (0.3 + 0.7 * tod.day) * (1 - ov * 0.65), rayK = sstep(-0.5, 4.5, tod.el) * (1 + 0.55 * tod.golden) * (1 - ov * 0.92);
-    const cmds: Cmd[] = [];
 
-    drawStatic(cmds, skyBareT, skyX, 0);
-    emitSky(cmds, tod, t, skyX);
+    {
+      const f = B.n;
+      B.pushRect(skyX, 0, skyBareW, skyBareH, 0, 0, 1, 1, 1, 1, 1, 1);
+      spriteCmd(skyBareT, f, false);
+    }
+    emitSky(tod, t, skyX);
     if (cirrusT) {
       const f = B.n;
-      const tileW = cirrusT.w;
+      const tileW = cirrusW;
       const shift = windTravel * 6.5 - PAN * 0.025 * p;
       const ox = ((shift % tileW) + tileW) % tileW - tileW;
       const cA = (1 - 0.72 * tod.night) * (1 - ov * 0.75) * 0.85;
@@ -3525,22 +3838,22 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
         const cr = Math.min(1.06, 1 + 0.06 * tod.golden);
         const cg = 1 - 0.02 * tod.golden;
         const cb = mix(1.04, 0.84, tod.golden);
-        B.pushRect(ox, 0, tileW, cirrusT.h, 0, 0, 1, 1, cr, cg, cb, cA);
-        B.pushRect(ox + tileW, 0, tileW, cirrusT.h, 0, 0, 1, 1, cr, cg, cb, cA);
-        spriteCmd(cmds, cirrusT, f, false);
+        B.pushRect(ox, 0, tileW, cirrusH, 0, 0, 1, 1, cr, cg, cb, cA);
+        B.pushRect(ox + tileW, 0, tileW, cirrusH, 0, 0, 1, 1, cr, cg, cb, cA);
+        spriteCmd(cirrusT, f, false);
       }
     }
     const cloudAmp = 0.55 + 0.45 * Math.min(1.6, wx.windScale);
     const drift = (34 * Math.sin(2 * Math.PI * tm / LOOP) + 10 * Math.sin(2 * Math.PI * tm / 8)) * cloudAmp;
     {
-      const ct = cloudsT, f = B.n;
+      const f = B.n;
       const cDark = (1 - 0.25 * tod.night * (1 - 0.45 * tod.moonIllum * tod.moonA)) * (1 - 0.22 * ov * (1 - tod.night * 0.4));
       const cAlpha = 1 - 0.78 * tod.night * (1 - 0.65 * ov);
       const cR = Math.min(1.06, cDark * (1 + 0.06 * tod.golden));
       const cG = cDark * (1 - 0.02 * tod.golden);
       const cB = Math.min(1, cDark * mix(1.14, 0.82, tod.golden));
-      B.pushRect(-380 + drift - PAN * 0.05 * p, 0, ct.w, ct.h, 0, 0, 1, 1, cR, cG, cB, cAlpha);
-      spriteCmd(cmds, ct, f, false);
+      B.pushRect(-380 + drift - PAN * 0.05 * p, 0, cloudsW, cloudsH, 0, 0, 1, 1, cR, cG, cB, cAlpha);
+      spriteCmd(cloudsT, f, false);
     }
     if (ov > 0.01) {
       B.em = 1;
@@ -3548,11 +3861,12 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
       const tileW = W;
       const shift = windTravel * 14 + boostTravel * 20 + gustTravel * 18 - PAN * 0.04 * p;
       const ox = ((shift % tileW) + tileW) % tileW - tileW;
-      const oc = mix3([0.52, 0.57, 0.64], [0.10 + 0.04 * moonSkyGlow, 0.15 + 0.05 * moonSkyGlow, 0.26 + 0.08 * moonSkyGlow], tod.night);
+      _cCloudNight[0] = 0.10 + 0.04 * moonSkyGlow; _cCloudNight[1] = 0.15 + 0.05 * moonSkyGlow; _cCloudNight[2] = 0.26 + 0.08 * moonSkyGlow;
+      mix3Into(_ovCol, _cCloudDay, _cCloudNight, tod.night);
       const oa = ov * (0.58 + 0.26 * wx.storm);
-      B.pushRect(ox, 0, tileW, HOR + 40, 0, 0, 1, 1, oc[0], oc[1], oc[2], oa);
-      B.pushRect(ox + tileW, 0, tileW, HOR + 40, 0, 0, 1, 1, oc[0], oc[1], oc[2], oa);
-      spriteCmd(cmds, overcastTex, f, false);
+      B.pushRect(ox, 0, tileW, HOR + 40, 0, 0, 1, 1, _ovCol[0], _ovCol[1], _ovCol[2], oa);
+      B.pushRect(ox + tileW, 0, tileW, HOR + 40, 0, 0, 1, 1, _ovCol[0], _ovCol[1], _ovCol[2], oa);
+      spriteCmd(overcastTex, f, false);
       B.em = 0;
     }
     if (tod.moonA > 0.003 && tod.moonY < HOR + 55) {
@@ -3562,14 +3876,14 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
       const scA = tod.moonA * mix(0.22, 1.0, tod.night) * (0.38 + 0.62 * tod.moonIllum) * (0.22 + 0.28 * ov);
       B.pushRot(mx, my, 0, 560, 560, 0, 0, 1, 1, 0.55, 0.72, 1.0, scA * 0.34);
       B.pushRot(mx, my, 0, 230, 230, 0, 0, 1, 1, 0.84, 0.92, 1.0, scA * 0.42);
-      spriteCmd(cmds, moonHaloTex, f, true);
+      spriteCmd(moonHaloTex, f, true);
       B.em = 0;
     }
-    emitLightning(cmds, wx);
-    emitFireworks(cmds, tod, ov, wx, t, p);
-    emitSantaSleigh(cmds, tod, ov, t, p);
-    emitBats(cmds, tod, t, p, true);
-    emitBirds(cmds, tod, wx, t, p);
+    emitLightning(wx);
+    emitFireworks(tod, ov, wx, t, p);
+    emitSantaSleigh(tod, ov, t, p);
+    emitBats(tod, t, p, true);
+    emitBirds(tod, wx, t, p);
     {
       const rbRaw = forceRainbow
         ? 0.9
@@ -3579,95 +3893,102 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
         const f = B.n;
         const rx = W * 0.62 - PAN * 0.055 * p + (tod.sunX < W * 0.5 ? 60 : -180);
         B.pushRot(rx, HOR - 190, 0, 1280, 620, 0, 0, 1, 1, 1, 1, 1, rbRaw * 0.62);
-        spriteCmd(cmds, rainbowTex, f, true);
+        spriteCmd(getRainbowTex(), f, true);
         B.em = 0;
       }
     }
-    drawStatic(cmds, hillsT, -PAN * 0.08 * p, 0);
-    emitFog(cmds, tod.fog, tod.fogCol, p, 0);
+    drawStatic(hillsT, -PAN * 0.08 * p, hillsY);
+    emitFog(tod.fog, tod.fogCol, p, 0);
 
-    drawStatic(cmds, ridge0T, -PAN * 0.15 * p, 0);
-    drawStatic(cmds, ridgeBackT, -PAN * 0.15 * p, 0);
-    for (const T of Scene.L4.trees) emitTree(cmds, T, t, p, wx.windBoost, wx.windScale, tod);
-    drawStatic(cmds, ridge1T, -PAN * 0.15 * p, 0);
+    drawStatic(ridge0T, -PAN * 0.15 * p, ridgeY);
+    drawStatic(ridgeBackT, -PAN * 0.15 * p, ridgeBackY);
+    for (let i = 0; i < L4Trees.length; i++) emitTree(L4Trees[i], t, p, wx.windBoost, wx.windScale, tod);
+    drawStatic(ridge1T, -PAN * 0.15 * p, ridgeY);
 
     const ground = groundT;
     {
       const first = B.n;
       for (let y = HOR - 40; y < H; y += 12) {
         const h = Math.min(13, H - y);
-        B.pushRect(-PAN * parY(y + 6) * p, y, ground.w, h, 0, y / ground.h, 1, (y + h) / ground.h, 1, 1, 1, 1);
+        B.pushRect(-PAN * parY(y + 6) * p, y, ground.w, h, 0, (y - groundY) / ground.h, 1, (y + h - groundY) / ground.h, 1, 1, 1, 1);
       }
-      spriteCmd(cmds, ground, first, false);
+      spriteCmd(ground, first, false);
     }
 
-    cmds.push({type: 'grass', layer: G.back});
-    emitFlowers(cmds, FL.back, t, p, wx);
-    cmds.push({type: 'grass', layer: G.tuftA});
-    emitFlowers(cmds, FL.tuftA, t, p, wx);
-    emitFog(cmds, tod.fog, tod.fogCol, p, 1);
+    grassCmd(G.back);
+    emitFlowers(FL.back, t, p, wx);
+    grassCmd(G.tuftA);
+    emitFlowers(FL.tuftA, t, p, wx);
+    emitFog(tod.fog, tod.fogCol, p, 1);
 
-    emitShadowLayer(cmds, Scene.MD.trees, t, p, 0.4 * shadowK, wx.windScale, wx.windBoost);
-    for (const T of Scene.MD.trees) emitTree(cmds, T, t, p, wx.windBoost, wx.windScale, tod);
-    emitFog(cmds, tod.fog, tod.fogCol, p, 2);
-    emitRain(cmds, wx, tod, t, p, 0, rainAng);
-    emitSnow(cmds, wx, tod, t, p, 0);
+    emitShadowLayer(MDTrees, t, p, 0.4 * shadowK, wx.windScale, wx.windBoost);
+    for (let i = 0; i < MDTrees.length; i++) emitTree(MDTrees[i], t, p, wx.windBoost, wx.windScale, tod);
+    emitFog(tod.fog, tod.fogCol, p, 2);
+    emitRain(wx, tod, t, p, 0, rainAng);
+    emitSnow(wx, tod, t, p, 0);
 
-    emitShadowLayer(cmds, Scene.L23.trees, t, p, 0.55 * shadowK, wx.windScale, wx.windBoost);
-    emitChristmasSnowGlow(cmds, tod, t, p);
-    for (const T of Scene.L23.trees) emitTree(cmds, T, t, p, wx.windBoost, wx.windScale, tod);
-    emitLantern(cmds, tod, t, p);
-    emitPumpkins(cmds, tod, t, p, 'L23');
-    emitBats(cmds, tod, t, p, false);
-    cmds.push({type: 'grass', layer: G.tuftB});
-    emitFlowers(cmds, FL.tuftB, t, p, wx);
-    cmds.push({type: 'grass', layer: G.tuftC});
-    emitFlowers(cmds, FL.tuftC, t, p, wx);
-    emitLeaves(cmds, t, p, wx.windScale);
-    cmds.push({type: 'grass', layer: G.mid});
-    emitFlowers(cmds, FL.mid, t, p, wx);
-    emitShadowLayer(cmds, Scene.L2.trees, t, p, 0.58 * shadowK, wx.windScale, wx.windBoost);
-    for (const T of Scene.L2.trees) emitTree(cmds, T, t, p, wx.windBoost, wx.windScale, tod);
-    emitPumpkins(cmds, tod, t, p, 'L2');
-    cmds.push({type: 'grass', layer: G.midFront});
-    emitFlowers(cmds, FL.midFront, t, p, wx);
-    emitFireflies(cmds, tod, t, p, false);
-    emitFog(cmds, tod.fog, tod.fogCol, p, 3);
-    emitRain(cmds, wx, tod, t, p, 1, rainAng);
-    emitSnow(cmds, wx, tod, t, p, 1);
+    emitShadowLayer(L23Trees, t, p, 0.55 * shadowK, wx.windScale, wx.windBoost);
+    emitChristmasSnowGlow(tod, t, p);
+    for (let i = 0; i < L23Trees.length; i++) emitTree(L23Trees[i], t, p, wx.windBoost, wx.windScale, tod);
+    emitLantern(tod, t, p);
+    emitPumpkins(tod, t, p, 'L23');
+    emitBats(tod, t, p, false);
+    grassCmd(G.tuftB);
+    emitFlowers(FL.tuftB, t, p, wx);
+    grassCmd(G.tuftC);
+    emitFlowers(FL.tuftC, t, p, wx);
+    emitLeaves(t, p, wx.windScale);
+    grassCmd(G.mid);
+    emitFlowers(FL.mid, t, p, wx);
+    emitShadowLayer(L2Trees, t, p, 0.58 * shadowK, wx.windScale, wx.windBoost);
+    for (let i = 0; i < L2Trees.length; i++) emitTree(L2Trees[i], t, p, wx.windBoost, wx.windScale, tod);
+    emitPumpkins(tod, t, p, 'L2');
+    grassCmd(G.midFront);
+    emitFlowers(FL.midFront, t, p, wx);
+    emitFireflies(tod, t, p, false);
+    emitFog(tod.fog, tod.fogCol, p, 3);
+    emitRain(wx, tod, t, p, 1, rainAng);
+    emitSnow(wx, tod, t, p, 1);
 
     if (rayK > 0.002) {
       const k = 0.5 + 0.5 * Math.sin(2 * Math.PI * tm / 12), shim = 0.84 + 0.16 * noise1(t * 1.1);
       const rx = -PAN * 0.05 * p + 6 * Math.sin(t * 0.3) + (tod.sunX - SUN.x) * 0.55;
       const ry = Math.max(0, (tod.sunY - SUN.y) * 0.55);
       const f0 = B.n;
-      B.pushRect(rx, ry, rays0T.w, rays0T.h, 0, 0, 1, 1, tod.sunCol[0], tod.sunCol[1], tod.sunCol[2], (0.32 + 0.16 * k) * shim * rayF * rayK);
-      spriteCmd(cmds, rays0T, f0, true);
+      B.pushRect(rx, ry, raysW, raysH, 0, 0, 1, 1, tod.sunCol[0], tod.sunCol[1], tod.sunCol[2], (0.32 + 0.16 * k) * shim * rayF * rayK);
+      spriteCmd(rays0T, f0, true);
       const f1 = B.n;
-      B.pushRect(rx, ry, rays1T.w, rays1T.h, 0, 0, 1, 1, tod.sunCol[0], tod.sunCol[1], tod.sunCol[2], (0.32 + 0.16 * (1 - k)) * shim * rayF * rayK);
-      spriteCmd(cmds, rays1T, f1, true);
+      B.pushRect(rx, ry, raysW, raysH, 0, 0, 1, 1, tod.sunCol[0], tod.sunCol[1], tod.sunCol[2], (0.32 + 0.16 * (1 - k)) * shim * rayF * rayK);
+      spriteCmd(rays1T, f1, true);
     }
 
-    cmds.push({type: 'grass', layer: G.frontA});
-    emitFlowers(cmds, FL.frontA, t, p, wx);
-    emitButterflies(cmds, tod, wx, t, p);
+    grassCmd(G.frontA);
+    emitFlowers(FL.frontA, t, p, wx);
+    emitButterflies(tod, wx, t, p);
 
-    emitShadowLayer(cmds, Scene.L1.trees, t, p, 0.6 * shadowK, wx.windScale, wx.windBoost);
-    for (const T of Scene.L1.trees) emitTree(cmds, T, t, p, wx.windBoost, wx.windScale, tod);
-    emitPumpkins(cmds, tod, t, p, 'L1');
-    cmds.push({type: 'grass', layer: G.frontB});
-    emitFlowers(cmds, FL.frontB, t, p, wx);
-    emitSplashes(cmds, wx, tod, t, p);
-    cmds.push({type: 'grass', layer: G.fg});
-    emitFlowers(cmds, FL.fg, t, p, wx);
+    emitShadowLayer(L1Trees, t, p, 0.6 * shadowK, wx.windScale, wx.windBoost);
+    for (let i = 0; i < L1Trees.length; i++) emitTree(L1Trees[i], t, p, wx.windBoost, wx.windScale, tod);
+    emitPumpkins(tod, t, p, 'L1');
+    grassCmd(G.frontB);
+    emitFlowers(FL.frontB, t, p, wx);
+    emitSplashes(wx, tod, t, p);
+    grassCmd(G.fg);
+    emitFlowers(FL.fg, t, p, wx);
 
-    emitMotes(cmds, t, p, sstep(0, 10, tod.el) * (1 - ov) * (1 - wx.rain), tod.golden);
-    emitDandelionSeeds(cmds, tod, wx, t, p);
-    emitFireflies(cmds, tod, t, p, true);
-    emitRain(cmds, wx, tod, t, p, 2, rainAng);
-    emitSnow(cmds, wx, tod, t, p, 2);
+    emitMotes(t, p, sstep(0, 10, tod.el) * (1 - ov) * (1 - wx.rain), tod.golden);
+    emitDandelionSeeds(tod, wx, t, p);
+    emitFireflies(tod, t, p, true);
+    emitRain(wx, tod, t, p, 2, rainAng);
+    emitSnow(wx, tod, t, p, 2);
 
-    device.queue.writeBuffer(instBuf, 0, B.data.subarray(0, B.n * 16));
+    if (B.n > instBufCap) {
+      try { instBuf.destroy(); } catch { /* ignore */ }
+      instBufCap = Math.ceil((B.n * 1.25) / 256) * 256;
+      instBuf = device.createBuffer({size: instBufCap * 64, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST});
+    }
+    if (B.n > 0) {
+      device.queue.writeBuffer(instBuf, 0, B.data.subarray(0, B.n * 16));
+    }
 
     const enc = device.createCommandEncoder();
     const scenePass = enc.beginRenderPass({
@@ -3678,7 +3999,8 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
     });
     scenePass.setBindGroup(0, globalsBG);
     let curPipe: GPURenderPipeline | null = null;
-    for (const cmd of cmds) {
+    for (let ci = 0; ci < cmdLen; ci++) {
+      const cmd = cmdPool[ci];
       if (cmd.type === 'sprite') {
         const pipe = cmd.add ? spriteAdd : spriteAlpha;
         if (curPipe !== pipe) { scenePass.setPipeline(pipe); curPipe = pipe; }
@@ -3716,6 +4038,21 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
     device.queue.submit([enc.finish()]);
   }
 
+  (window as any).__memStats = () => {
+    const cs = getStats();
+    return {
+      coreTexMB: +(cs.coreTexBytes / 1048576).toFixed(2),
+      coreBufMB: +(cs.coreBufBytes / 1048576).toFixed(2),
+      sceneTexMB: +(sceneTexBytes / 1048576).toFixed(2),
+      sceneBufMB: +((sceneBufBytes + instBufCap * 64) / 1048576).toFixed(2),
+      totalGpuMB: +((cs.coreTexBytes + cs.coreBufBytes + sceneTexBytes + sceneBufBytes + instBufCap * 64) / 1048576).toFixed(2),
+      atlasPages: atlasPageCount,
+      atlasMB: +(atlasBytes / 1048576).toFixed(2),
+      instBufCap,
+      lastInstances: B.n,
+    };
+  };
+
   return {
     render,
     ready: () => device.queue.onSubmittedWorkDone(),
@@ -3723,9 +4060,18 @@ export async function createRenderer(canvas: HTMLCanvasElement, Scene: any, exis
     setFlowerColors: applyFlowerColors,
     setWildlife: (enabled: boolean) => { wildlifeEnabled = Boolean(enabled); },
     destroy: (keepCore = false) => {
+      try { instBuf.destroy(); } catch { /* ignore */ }
       for (const tex of sceneTextures) { try { tex.destroy(); } catch { /* ignore */ } }
       for (const buf of sceneBuffers) { try { buf.destroy(); } catch { /* ignore */ } }
-      if (!keepCore) { try { device.destroy(); } catch { /* ignore */ } }
+      sceneTextures.length = 0;
+      sceneBuffers.length = 0;
+      if (!keepCore) {
+        for (const tex of coreTextures) { try { tex.destroy(); } catch { /* ignore */ } }
+        for (const buf of coreBuffers) { try { buf.destroy(); } catch { /* ignore */ } }
+        coreTextures.length = 0;
+        coreBuffers.length = 0;
+        try { device.destroy(); } catch { /* ignore */ }
+      }
     },
   };
 }

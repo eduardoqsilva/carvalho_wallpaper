@@ -8,7 +8,12 @@ type V3 = [number, number, number];
 const clamp = (x: number, a = 0, b = 1) => Math.max(a, Math.min(b, x));
 const sstep = (a: number, b: number, x: number) => { const u = clamp((x - a) / (b - a)); return u * u * (3 - 2 * u); };
 const mix = (a: number, b: number, u: number) => a + (b - a) * u;
-const mix3 = (a: V3, b: V3, u: number): V3 => [mix(a[0], b[0], u), mix(a[1], b[1], u), mix(a[2], b[2], u)];
+const mix3Into = (out: V3, a: V3, b: V3, u: number) => {
+  out[0] = a[0] + (b[0] - a[0]) * u;
+  out[1] = a[1] + (b[1] - a[1]) * u;
+  out[2] = a[2] + (b[2] - a[2]) * u;
+};
+const set3 = (out: V3, x: number, y: number, z: number) => { out[0] = x; out[1] = y; out[2] = z; };
 const hex = (s: string): V3 => { const n = parseInt(s.slice(1), 16); return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255]; };
 const D2R = Math.PI / 180;
 
@@ -102,12 +107,34 @@ export function setSkyFeatures(opts: {fireflies?: boolean; meteors?: boolean}) {
   if (opts.meteors !== undefined) enableMeteors = opts.meteors;
 }
 
+const _clockDate = new Date();
+const _fixedDate = Q.get('date') ? new Date(Q.get('date') + 'T00:00:00') : null;
+let cachedYear = -1, cachedYearStartMs = 0;
+function yearStartMs(year: number): number {
+  if (year !== cachedYear) {
+    cachedYear = year;
+    cachedYearStartMs = new Date(year, 0, 0).getTime();
+  }
+  return cachedYearStartMs;
+}
+
 function clock(): Date {
-  const base = Q.get('date') ? new Date(Q.get('date') + 'T00:00:00') : null;   // ?date=2026-12-24 (testing)
-  if (base && !isNaN(base.getTime())) return new Date(base.getTime() + (fixedHour ?? 12) * 3600e3);
-  if (!realTime && fixedHour !== null) { const d = new Date(); d.setHours(0, 0, 0, 0); return new Date(d.getTime() + fixedHour * 3600e3); }
-  if (CYCLE > 0) return new Date(T0 + (Date.now() - T0) * 86400 / CYCLE);
-  return new Date();
+  if (_fixedDate && !isNaN(_fixedDate.getTime())) {
+    _clockDate.setTime(_fixedDate.getTime() + (fixedHour ?? 12) * 3600e3);
+    return _clockDate;
+  }
+  if (!realTime && fixedHour !== null) {
+    _clockDate.setTime(Date.now());
+    _clockDate.setHours(0, 0, 0, 0);
+    _clockDate.setTime(_clockDate.getTime() + fixedHour * 3600e3);
+    return _clockDate;
+  }
+  if (CYCLE > 0) {
+    _clockDate.setTime(T0 + (Date.now() - T0) * 86400 / CYCLE);
+    return _clockDate;
+  }
+  _clockDate.setTime(Date.now());
+  return _clockDate;
 }
 
 export function isHalloweenWeek(d: Date = clock()): boolean {
@@ -130,15 +157,15 @@ export function isNewYearMidnightWindow(d: Date = clock()): boolean {
   return (m === 11 && day === 31 && h >= 23 + 55 / 60) || (m === 0 && day === 1 && h <= 0.5);
 }
 
-export function getActiveSeason(): Season {
+export function getActiveSeason(d?: Date): Season {
   if (seasonPref !== 'auto') return seasonPref;
-  const d = clock();
+  const curD = d ?? clock();
   if (holidaysEnabled) {
-    if (isNewYearEvent(d)) return 'newyear';
-    if (isChristmasWeek(d)) return 'christmas';
-    if (isHalloweenWeek(d)) return 'halloween';
+    if (isNewYearEvent(curD)) return 'newyear';
+    if (isChristmasWeek(curD)) return 'christmas';
+    if (isHalloweenWeek(curD)) return 'halloween';
   }
-  const doy = (d.getTime() - new Date(d.getFullYear(), 0, 0).getTime()) / 86400e3;
+  const doy = (curD.getTime() - yearStartMs(curD.getFullYear())) / 86400e3;
   if (isSouth()) {
     if (doy >= 79 && doy < 172) return 'autumn';
     if (doy >= 172 && doy < 265) return 'winter';
@@ -193,6 +220,7 @@ const PRESET_SOLAR: Record<Exclude<TimePreset, 'custom'>, {el: number; afternoon
   night:   {el: -35.0, afternoon: true, fixedHa: 180},
 };
 
+const _haSolved = {ha: 0, exact: true};
 function solveHourAngle(latD: number, decD: number, targetEl: number, afternoon: boolean): {ha: number; exact: boolean} {
   const denom = Math.cos(latD * D2R) * Math.cos(decD * D2R);
   const rawCos = Math.abs(denom) < 1e-5
@@ -200,14 +228,36 @@ function solveHourAngle(latD: number, decD: number, targetEl: number, afternoon:
     : (Math.sin(targetEl * D2R) - Math.sin(latD * D2R) * Math.sin(decD * D2R)) / denom;
   const exact = rawCos >= -1 && rawCos <= 1;
   const haAbs = Math.acos(clamp(rawCos, -1, 1)) / D2R;
-  return {ha: afternoon ? haAbs : -haAbs, exact};
+  _haSolved.ha = afternoon ? haAbs : -haAbs;
+  _haSolved.exact = exact;
+  return _haSolved;
 }
+
+const todOut: TOD = {
+  hour: 12, secs: 0, el: 0,
+  day: 1, night: 0, warm: 0, golden: 0,
+  stars: 0, fireflies: 0, meteors: 0,
+  tint: [1, 1, 1], desat: 0, lift: [0, 0, 0],
+  skyA: 0, skyTop: [0, 0, 0], skyMid: [0, 0, 0], skyHor: [0, 0, 0],
+  sunX: 0, sunY: 0, sunA: 1, sunVis: 1, sunCol: [1, 1, 1],
+  moonX: 0, moonY: 0, moonA: 0, moonPhase: 0, moonIllum: 0,
+  fog: 0, fogCol: [0, 0, 0],
+};
+const _dayFogSummer: V3 = [0.84, 0.91, 0.93];
+const _dayFogAutumn: V3 = [0.9, 0.86, 0.81];
+const _dayFogWinter: V3 = [0.84, 0.89, 0.95];
+const _dayFogHallow: V3 = [0.76, 0.72, 0.84];
+const _goldenFog: V3 = [1.0, 0.83, 0.50];
+const _nightFogH0: V3 = [0.10, 0.07, 0.18], _nightFogH1: V3 = [0.18, 0.15, 0.30];
+const _nightFogN0: V3 = [0.08, 0.13, 0.25], _nightFogN1: V3 = [0.16, 0.23, 0.38];
+const _sunWarmCol: V3 = [1, 0.56, 0.28], _sunDayCol: V3 = [1, 0.99, 0.95], _sunGoldCol: V3 = [1.0, 0.84, 0.42];
+const _tmpWarmFog: V3 = [0, 0, 0], _tmpNightFog: V3 = [0, 0, 0], _tmpSunBase: V3 = [0, 0, 0];
 
 export function timeOfDay(): TOD {
   const d = clock();
   const ms = d.getTime();
   let hour = d.getHours() + d.getMinutes() / 60 + d.getSeconds() / 3600 + d.getMilliseconds() / 3600e3;
-  const start = new Date(d.getFullYear(), 0, 0).getTime();
+  const start = yearStartMs(d.getFullYear());
   const n = (ms - start) / 86400e3;                                       // fractional day of year
   const dec = -23.44 * Math.cos(2 * Math.PI / 365 * (n + 10));
   const B = 2 * Math.PI * (n - 81) / 364;
@@ -236,8 +286,17 @@ export function timeOfDay(): TOD {
   let i = 0; while (i < KC.length - 2 && el > KC[i + 1].el) i++;
   const k0 = KC[i], k1 = KC[i + 1], u0 = clamp((el - k0.el) / (k1.el - k0.el)), u = u0 * u0 * (3 - 2 * u0);
   const morning = ha < 0 ? 0.68 * (1 - sstep(2, 11, el)) : 0;
-  let skyHor = mix3(k0.horC, k1.horC, u), skyMid = mix3(k0.midC, k1.midC, u);
-  if (morning > 0) { skyHor = mix3(skyHor, [skyHor[0] * 0.97, skyHor[1] * 0.9, skyHor[2] * 1.08], morning); skyMid = mix3(skyMid, [skyMid[0] * 0.96, skyMid[1] * 0.94, skyMid[2] * 1.05], morning); }
+  const skyHor = todOut.skyHor, skyMid = todOut.skyMid, skyTop = todOut.skyTop;
+  mix3Into(skyHor, k0.horC, k1.horC, u);
+  mix3Into(skyMid, k0.midC, k1.midC, u);
+  if (morning > 0) {
+    skyHor[0] = mix(skyHor[0], skyHor[0] * 0.97, morning);
+    skyHor[1] = mix(skyHor[1], skyHor[1] * 0.9, morning);
+    skyHor[2] = mix(skyHor[2], skyHor[2] * 1.08, morning);
+    skyMid[0] = mix(skyMid[0], skyMid[0] * 0.96, morning);
+    skyMid[1] = mix(skyMid[1], skyMid[1] * 0.94, morning);
+    skyMid[2] = mix(skyMid[2], skyMid[2] * 1.05, morning);
+  }
 
   // moon: phase from the synodic month, rides about phase x 24 h behind the sun
   const jd = ms / 86400e3 + 2440587.5;
@@ -253,16 +312,19 @@ export function timeOfDay(): TOD {
   const day = sstep(-3, 10, el);
   const moonUp = sstep(-2, 6, mel);
   const moonLight = moonUp * moonIllum;
-  const tint = mix3(k0.tint, k1.tint, u);
+  const tint = todOut.tint;
+  mix3Into(tint, k0.tint, k1.tint, u);
   const nb = 0.94 + 0.34 * moonLight;                                       // clear starlit nights stay readable; moonlight adds extra lift
-  for (let c = 0; c < 3; c++) tint[c] *= mix(1, nb, night);
+  const nbMul = mix(1, nb, night);
+  tint[0] *= nbMul; tint[1] *= nbMul; tint[2] *= nbMul;
 
-  let skyTop = mix3(k0.topC, k1.topC, u);
+  mix3Into(skyTop, k0.topC, k1.topC, u);
   const skyMoon = night * moonLight;
   if (skyMoon > 0.001) {
-    skyTop = mix3(skyTop, [skyTop[0] + 0.03, skyTop[1] + 0.05, skyTop[2] + 0.09], skyMoon * 0.65);
-    skyMid = mix3(skyMid, [skyMid[0] + 0.04, skyMid[1] + 0.07, skyMid[2] + 0.12], skyMoon * 0.65);
-    skyHor = mix3(skyHor, [skyHor[0] + 0.05, skyHor[1] + 0.08, skyHor[2] + 0.13], skyMoon * 0.65);
+    const sm = skyMoon * 0.65;
+    skyTop[0] += 0.03 * sm; skyTop[1] += 0.05 * sm; skyTop[2] += 0.09 * sm;
+    skyMid[0] += 0.04 * sm; skyMid[1] += 0.07 * sm; skyMid[2] += 0.12 * sm;
+    skyHor[0] += 0.05 * sm; skyHor[1] += 0.08 * sm; skyHor[2] += 0.13 * sm;
   }
 
   const sunY = HOR - 95 - (clamp(el, -25, 40) / 40) * (HOR - 95 - SUN.y);
@@ -271,34 +333,45 @@ export function timeOfDay(): TOD {
   const golden = sstep(-1.0, 3.0, el) * (1 - sstep(9.0, 17.5, el)) * (ha < 0 ? 0.78 : 1.0);
 
   // layered atmospheric mist: subtle midday valley haze, rich morning radiation fog, gentle night mist
-  const season = getActiveSeason();
+  const season = getActiveSeason(d);
   const winter = isWinterLike(season), hallow = season === 'halloween';
   const seasonFogK = hallow ? 1.45 : winter ? 1.38 : season === 'autumn' ? 1.22 : 1.0;
   const morningFog = ha < 0 ? sstep(-6, 2, el) * (1 - sstep(4, 14, el)) : 0;
   const eveningFog = 1 - sstep(-6, 4, el);
   const fog = fogOverride !== null ? clamp(fogOverride, 0, 1) : clamp((0.28 + 0.48 * morningFog + 0.28 * eveningFog + 0.08 * golden) * seasonFogK, 0, 1);
 
-  const dayFogCol: V3 = hallow ? [0.76, 0.72, 0.84] : winter ? [0.84, 0.89, 0.95] : season === 'autumn' ? [0.9, 0.86, 0.81] : [0.84, 0.91, 0.93];
-  const goldenFog: V3 = [1.0, 0.83, 0.50];
-  const warmFogCol = mix3(mix3(dayFogCol, skyHor, clamp(warm * (1 - night) * 0.85, 0, 1)), goldenFog, golden * 0.44);
-  const nightFogCol = hallow
-    ? mix3([0.10, 0.07, 0.18], [0.18, 0.15, 0.30], moonLight)
-    : mix3([0.08, 0.13, 0.25], [0.16, 0.23, 0.38], moonLight);
-  const fogCol = mix3(warmFogCol, nightFogCol, night);
+  const dayFogCol = hallow ? _dayFogHallow : winter ? _dayFogWinter : season === 'autumn' ? _dayFogAutumn : _dayFogSummer;
+  mix3Into(_tmpWarmFog, dayFogCol, skyHor, clamp(warm * (1 - night) * 0.85, 0, 1));
+  mix3Into(_tmpWarmFog, _tmpWarmFog, _goldenFog, golden * 0.44);
+  if (hallow) mix3Into(_tmpNightFog, _nightFogH0, _nightFogH1, moonLight);
+  else mix3Into(_tmpNightFog, _nightFogN0, _nightFogN1, moonLight);
+  mix3Into(todOut.fogCol, _tmpWarmFog, _tmpNightFog, night);
 
-  const sunBase = mix3([1, 0.56, 0.28], [1, 0.99, 0.95], 1 - warm);
-  const sunCol = mix3(sunBase, [1.0, 0.84, 0.42], golden * 0.68);
+  mix3Into(_tmpSunBase, _sunWarmCol, _sunDayCol, 1 - warm);
+  mix3Into(todOut.sunCol, _tmpSunBase, _sunGoldCol, golden * 0.68);
+  mix3Into(todOut.lift, k0.lift, k1.lift, u);
 
-  return {
-    hour, secs: ms / 1000, el,
-    day, night, warm, golden,
-    stars: (1 - sstep(-10.5, 0.0, el)) * (1 - 0.16 * moonLight),
-    fireflies: enableFireflies ? 1 - sstep(-9, 1, el) : 0,
-    meteors: enableMeteors ? 1 - sstep(-12, -4.5, el) : 0,
-    tint, desat: mix(k0.desat, k1.desat, u), lift: mix3(k0.lift, k1.lift, u),
-    skyA: mix(k0.a, k1.a, u), skyTop, skyMid, skyHor,
-    sunX, sunY, sunA: sstep(-7, 0.5, el), sunVis: sstep(-3, 4, el), sunCol,
-    moonX, moonY, moonA: moonUp * mix(0.38, 1, sstep(-2, 10, -el + 6)), moonPhase, moonIllum,
-    fog, fogCol,
-  };
+  todOut.hour = hour;
+  todOut.secs = ms / 1000;
+  todOut.el = el;
+  todOut.day = day;
+  todOut.night = night;
+  todOut.warm = warm;
+  todOut.golden = golden;
+  todOut.stars = (1 - sstep(-10.5, 0.0, el)) * (1 - 0.16 * moonLight);
+  todOut.fireflies = enableFireflies ? 1 - sstep(-9, 1, el) : 0;
+  todOut.meteors = enableMeteors ? 1 - sstep(-12, -4.5, el) : 0;
+  todOut.desat = mix(k0.desat, k1.desat, u);
+  todOut.skyA = mix(k0.a, k1.a, u);
+  todOut.sunX = sunX;
+  todOut.sunY = sunY;
+  todOut.sunA = sstep(-7, 0.5, el);
+  todOut.sunVis = sstep(-3, 4, el);
+  todOut.moonX = moonX;
+  todOut.moonY = moonY;
+  todOut.moonA = moonUp * mix(0.38, 1, sstep(-2, 10, -el + 6));
+  todOut.moonPhase = moonPhase;
+  todOut.moonIllum = moonIllum;
+  todOut.fog = fog;
+  return todOut;
 }

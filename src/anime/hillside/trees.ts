@@ -6,7 +6,7 @@
 // 3. every leaf cluster hangs on its branch (its pivot rides the same field), swings about that joint, curls downwind
 //    toward its far end and ripples like a light cloth (thin strips with a wave running through them);
 // 4. single leaves flip their pale side in the gusts. Shrubs have no branches: drawn whole, swayed like heavy cloth.
-import {buildTree, buildTreePieces, RAMPS, RampName, Species} from '../tree/paintTree2';
+import {buildTreeCropped, buildTreePieces, clearRampCache, RAMPS, RampName, releaseCanvas, Species} from '../tree/paintTree2';
 import {SPECIES} from '../tree/species';
 import {W, wind, windLag, noise1, WCLASS, WRESP, WClass} from './wind';
 
@@ -16,12 +16,13 @@ export const REF = 620;                                  // screen px of a scale
 const SS = 1.08;                                         // pieces are painted a little larger: the camera pushes in
 const mk = (w: number, h: number) => { const c = document.createElement('canvas'); c.width = Math.max(1, Math.ceil(w)); c.height = Math.max(1, Math.ceil(h)); return c; };
 
-export type HPiece = {kind: 'wood' | 'cluster'; c: HTMLCanvasElement; pad: number; x: number; y: number; px: number; py: number; ph: number; rim: number; flecks: number[]; fc: string; cells?: Int32Array};
+export type HPiece = {kind: 'wood' | 'cluster'; c: HTMLCanvasElement; pad: number; x: number; y: number; px: number; py: number; ph: number; rim: number; flecks: number[]; fc: string; cells?: Uint16Array | Int32Array; rows?: number; cols?: number};
 export type Look = {filter: string; hz: number; hzCol: string; blur: number};
 export type LookGpu = {bright: number; sat: number; hz: number; hzCol: [number, number, number]};
+export type FlatBase = {c: HTMLCanvasElement; ox: number; oy: number};
 export type HTree = {
   id: string; cls: WClass; x: number; base: number; par: number; s: number; sc: number; m: number;
-  pieces: HPiece[]; flat?: HTMLCanvasElement;
+  pieces: HPiece[]; flat?: HTMLCanvasElement; flatOx?: number; flatOy?: number; flatPad?: number;
   top: number; ccx: number; ccy: number; cr: number; ry: number; ph: number; lean: number;
   amp: number; rows: number; cols: number; strips: number; cols2: string[];
   look?: LookGpu;
@@ -64,7 +65,7 @@ function scaled(src: HTMLCanvasElement, s: number, L: Look, res = 2, deferLook =
   if (L.hz > 0) { g.globalCompositeOperation = 'source-atop'; g.fillStyle = L.hzCol; g.globalAlpha = L.hz; g.fillRect(0, 0, c.width, c.height); }
   return {c, pad};
 }
-const CELL_CACHE = new WeakMap<HTMLCanvasElement, Map<string, Int32Array>>();
+const CELL_CACHE = new WeakMap<HTMLCanvasElement, Map<string, Uint16Array>>();
 // which cells of a wood grid hold any paint (empty cells are skipped every frame)
 function liveCells(c: HTMLCanvasElement, rows: number, cols: number) {
   let byGrid = CELL_CACHE.get(c);
@@ -85,7 +86,7 @@ function liveCells(c: HTMLCanvasElement, rows: number, cols: number) {
     for (let y = y0; y < y1 && !hit; y++) for (let x = x0; x < x1; x += 2) if (d[(y * c.width + x) * 4 + 3] > 2) { hit = true; break; }
     if (hit) out.push(i, j);
   }
-  const res = Int32Array.from(out);
+  const res = Uint16Array.from(out);
   byGrid.set(gkey, res);
   return res;
 }
@@ -93,14 +94,44 @@ function liveCells(c: HTMLCanvasElement, rows: number, cols: number) {
 // teaching switches (1 = normal): trunk lean, branch bend, leaf-cluster sway, leaf cloth ripple. The scene never changes them.
 export const WMASK = {lean: 1, limb: 1, leaf: 1, cloth: 1};
 const BASES = new Map<string, ReturnType<typeof buildTreePieces>>();
-const FLAT_BASES = new Map<string, HTMLCanvasElement>();
-export function getFlatBase(id: string, seed: number, res = 0.75): HTMLCanvasElement {
+const FLAT_BASES = new Map<string, FlatBase>();
+const SCALED_FLAT_CACHE = new Map<string, {c: HTMLCanvasElement; pad: number}>();
+const SCALED_PIECES_CACHE = new Map<string, HPiece[]>();
+
+export function getFlatBase(id: string, seed: number, res = 0.75): FlatBase {
   const fkey = `${id}#${seed}#${res}#`;
   let hit = FLAT_BASES.get(fkey);
-  if (!hit) { hit = buildTree(seed, SPECIES[id], res); FLAT_BASES.set(fkey, hit); }
+  if (!hit) { hit = buildTreeCropped(seed, SPECIES[id], res); FLAT_BASES.set(fkey, hit); }
   return hit;
 }
-export function clearBases() { BASES.clear(); FLAT_BASES.clear(); }
+export function clearFlatBasesByRes(resFilter: number) {
+  for (const [k, fb] of FLAT_BASES) {
+    if (Number(k.split('#')[2]) === resFilter) {
+      releaseCanvas(fb.c);
+      FLAT_BASES.delete(k);
+    }
+  }
+}
+export function clearBasesByRes(resFilter: number) {
+  for (const [k, pieces] of BASES) {
+    if (Number(k.split('#')[2]) === resFilter) {
+      for (const P of pieces) releaseCanvas(P.c);
+      BASES.delete(k);
+    }
+  }
+  clearFlatBasesByRes(resFilter);
+}
+export function clearBases() {
+  for (const pieces of BASES.values()) {
+    for (const P of pieces) releaseCanvas(P.c);
+  }
+  for (const fb of FLAT_BASES.values()) releaseCanvas(fb.c);
+  BASES.clear();
+  FLAT_BASES.clear();
+  SCALED_FLAT_CACHE.clear();
+  SCALED_PIECES_CACHE.clear();
+  clearRampCache();
+}
 // plant a tree: species id, variant seed, screen x of the trunk, base y, scale (1 = REF px tall), layer parallax
 export function plant(id: string, seed: number, x: number, base: number, scale: number, par: number, L: Look, detail = 1, over?: Partial<Species>, opts?: {flat?: boolean; res?: number; deferLook?: boolean}): HTree {
   const sp: Species = over ? {...SPECIES[id], ...over} : SPECIES[id], cls = WCLASS[id] ?? 'heavy', m = REF * scale / 818, s = m * SS;
@@ -108,24 +139,71 @@ export function plant(id: string, seed: number, x: number, base: number, scale: 
   const r = Math.sin((x + seed * 13.7) * 12.9898) * 43758.5453, ph = (r - Math.floor(r)) * 6.283;
   const rows = Math.max(6, Math.round(34 * Math.min(1, m) * detail)), cols = Math.max(2, Math.round(10 * Math.min(1, m) * detail));
   const deferLook = Boolean(opts?.deferLook);
-  const T: HTree = {id, cls, x, base, par, s, sc: 1 / SS, m, pieces: [], top: sp.cy - sp.ryT, ccx: sp.cx ?? 333 + (sp.lean ?? 0), ccy: sp.cy,
-    cr: sp.rx, ry: sp.ryT, ph, lean: cls === 'hero' ? 0 : (Math.sin(ph * 3.1) * 0.5) * 0.02, amp: 26, rows, cols, strips: Math.max(1, Math.round(9 * Math.min(1, m * 1.3) * detail)), cols2: leafColours(id),
+  const sTex = deferLook ? Math.min(res, Math.pow(2, Math.ceil(Math.log2(Math.max(0.05, s)) * 3) / 3)) : s;
+  const scDraw = deferLook ? (m / sTex) : (1 / SS);
+  const T: HTree = {id, cls, x, base, par, s: sTex, sc: scDraw, m, pieces: [], top: sp.cy - sp.ryT, ccx: sp.cx ?? 333 + (sp.lean ?? 0), ccy: sp.cy,
+    cr: sp.rx, ry: sp.ryT, ph, lean: cls === 'hero' ? 0 : (Math.sin(ph * 3.1) * 0.5) * 0.02, amp: 26, rows, cols, strips: Math.max(1, Math.round(9 * Math.min(1, m * 1.3) * detail)), cols2: deferLook ? leafColours(id) : leafColours(id),
     look: deferLook ? parseLook(L) : undefined};
   const overKey = over ? JSON.stringify(over) : '';
   if (cls === 'shrub' || opts?.flat) {
     const fkey = `${id}#${seed}#${res}#${overKey}`;
-    if (!FLAT_BASES.has(fkey)) FLAT_BASES.set(fkey, buildTree(seed, sp, res));
-    T.flat = scaled(FLAT_BASES.get(fkey)!, s, L, res, deferLook).c;
+    let fb = FLAT_BASES.get(fkey);
+    if (!fb) { fb = buildTreeCropped(seed, sp, res); FLAT_BASES.set(fkey, fb); }
+    if (deferLook) {
+      const skey = `${fkey}|${sTex}|${L.blur}`;
+      let hit = SCALED_FLAT_CACHE.get(skey);
+      if (!hit) {
+        hit = scaled(fb.c, sTex, L, res, true);
+        SCALED_FLAT_CACHE.set(skey, hit);
+      }
+      T.flat = hit.c;
+      T.flatOx = fb.ox;
+      T.flatOy = fb.oy;
+      T.flatPad = hit.pad;
+    } else {
+      const hit = scaled(fb.c, sTex, L, res, false);
+      T.flat = hit.c;
+      T.flatOx = fb.ox;
+      T.flatOy = fb.oy;
+      T.flatPad = hit.pad;
+    }
     return T;
   }
   const key = `${id}#${seed}#${res}#${overKey}`;
-  if (!BASES.has(key)) BASES.set(key, buildTreePieces(seed, sp, res));
-  T.pieces = BASES.get(key)!.map((P) => {
-    const {c, pad} = scaled(P.c, s, L, res, deferLook);
-    const hp: HPiece = {...P, c, pad};
-    if (P.kind === 'wood') hp.cells = liveCells(P.c, rows, cols);
-    return hp;
-  });
+  if (!BASES.has(key)) BASES.set(key, buildTreePieces(seed, sp, res, deferLook));
+  if (deferLook) {
+    const skey = `${key}|${sTex}|${L.blur}|${rows}x${cols}`;
+    let cached = SCALED_PIECES_CACHE.get(skey);
+    if (!cached) {
+      cached = BASES.get(key)!.map((P) => {
+        const {c, pad} = scaled(P.c, sTex, L, res, true);
+        const hp: HPiece = {...P, c, pad};
+        if (P.kind === 'wood') {
+          const pRows = Math.max(2, Math.min(rows, Math.round((P.c.height / res) / 26)));
+          const pCols = Math.max(1, Math.min(cols, Math.round((P.c.width / res) / 68)));
+          hp.rows = pRows;
+          hp.cols = pCols;
+          hp.cells = liveCells(P.c, pRows, pCols);
+        }
+        return hp;
+      });
+      SCALED_PIECES_CACHE.set(skey, cached);
+    }
+    T.pieces = cached;
+  } else {
+    T.pieces = BASES.get(key)!.map((P) => {
+      const {c, pad} = scaled(P.c, sTex, L, res, false);
+      const hp: HPiece = {...P, c, pad};
+      if (P.kind === 'wood') {
+        const pRows = Math.max(2, Math.min(rows, Math.round((P.c.height / res) / 26)));
+        const pCols = Math.max(1, Math.min(cols, Math.round((P.c.width / res) / 68)));
+        hp.rows = pRows;
+        hp.cols = pCols;
+        hp.cells = liveCells(P.c, pRows, pCols);
+      }
+      return hp;
+    });
+  }
   return T;
 }
 
@@ -161,15 +239,16 @@ export function contactShadow(g: C2, x: number, y: number, rx: number) {
 // a shrub as heavy cloth: thin strips shift downwind, more toward the top, one slow wave rising through the clump
 function drawCloth(g: C2, T: HTree, x: number, t: number) {
   const c = T.flat!, k = T.s, sc = T.sc, top = T.top - 40, wpx = T.cr * 2 * T.m;
+  const ox = T.flatOx ?? 0, oy = T.flatOy ?? 0, pad = T.flatPad ?? (c.width - 720 * k) / 2;
   const G = wind(x, t), Gs = windLag(x, t, 0.2, 0.5);
   const lean = wpx * 0.035 * (Gs - 0.22), wave = wpx * 0.012 * (0.35 + G);
-  const pad = (c.width - 720 * k) / 2;
-  const y0 = Math.floor(top * k), y1 = Math.ceil(1070 * k), st = Math.max(2, Math.round(3 / sc));
+  const y0 = Math.max(0, Math.floor((top - oy) * k)), y1 = Math.min(Math.ceil((1070 - oy) * k), c.height - pad * 2);
+  const st = Math.max(2, Math.round(3 / sc));
   for (let sy = y0; sy < y1; sy += st) {
-    const v = (sy + st / 2) / k, f = Math.max(0, Math.min(1, (1066 - v) / (1066 - top)));
+    const v = oy + (sy + st / 2) / k, f = Math.max(0, Math.min(1, (1066 - v) / (1066 - top)));
     const dx = lean * Math.pow(f, 1.4) + wave * f * Math.sin(t * 1.9 - f * 2.6 + T.ph) + wave * 0.4 * f * Math.sin(t * 3.1 - f * 4 + T.ph * 2);
     const dy = -wave * 0.25 * f * f * Math.max(0, Math.sin(t * 1.9 - f * 2.6 + T.ph));
-    g.drawImage(c, 0, sy + pad, c.width, st + 1, x - (TB.x * k + pad) * sc + dx, T.base + (sy - TB.y * k) * sc + dy, c.width * sc, (st + 1) * sc);
+    g.drawImage(c, 0, sy + pad, c.width, st + 1, x + ((ox - TB.x) * k - pad) * sc + dx, T.base + (sy - (TB.y - oy) * k) * sc + dy, c.width * sc, (st + 1) * sc);
   }
 }
 
@@ -203,7 +282,8 @@ export function drawTree(g: C2, T: HTree, t: number, p: number, pan: number) {
     const c = P.c, pad = P.pad;
     if (P.kind === 'wood') {
       // wood as a grid of cells, each moved by the field (branches bend instead of staying stiff)
-      const ch = c.height / T.rows, cw = c.width / T.cols, cl = P.cells!;
+      const pRows = P.rows ?? T.rows, pCols = P.cols ?? T.cols;
+      const ch = c.height / pRows, cw = c.width / pCols, cl = P.cells!;
       for (let q = 0; q < cl.length; q += 2) {
         const i = cl[q], j = cl[q + 1], csy = i * ch, csx = j * cw;
         const u = P.x + (csx + cw / 2 - pad) / T.s, v = P.y + (csy + ch / 2 - pad) / T.s;

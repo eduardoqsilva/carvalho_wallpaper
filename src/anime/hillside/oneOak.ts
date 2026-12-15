@@ -2,11 +2,11 @@
 // Built on the anime scene engine: the hero oak, hazy conifer ridge, clouds, meadow grass and the dust path all
 // follow the same 24 s looping wind. Every frame is a pure function of t (the driver feeds a continuous clock).
 import {W, H, HOR, LOOP, wind, windInt, noise1, ripple, rippleEnv} from './wind';
-import {plant, drawTree, clearBases, getFlatBase, HTree, HPiece, Look, REF} from './trees';
+import {plant, drawTree, clearBases, clearBasesByRes, clearFlatBasesByRes, getFlatBase, HTree, HPiece, Look, REF} from './trees';
 import {makeBlades, drawBlades, Blade, rng} from './grass';
 import {cloudDeck, cirrusDeck} from './clouds';
 import {attachHero} from './hero';
-import {Species} from '../tree/paintTree2';
+import {releaseCanvas, Species} from '../tree/paintTree2';
 import {SPECIES} from '../tree/species';
 import {isAutumnLike, isWinterLike, Season} from './sky';
 
@@ -41,6 +41,8 @@ export function setMouseTarget(nx: number, ny: number) {
   mouseTargetY = clamp(ny, -1, 1);
 }
 
+const camOut = {p: 0, z: 1};
+
 // camera: a slow breathing push-in and drift, blended with smooth mouse parallax (clamped so edges never show)
 export function camera(t: number) {
   const now = performance.now();
@@ -55,17 +57,15 @@ export function camera(t: number) {
   const mp = mouseParallaxEnabled ? mouseSmoothX : 0;
   const mz = mouseParallaxEnabled ? Math.max(0, (mouseSmoothY + 1) * 0.0045) : 0;
   if (!cameraMotionEnabled) {
-    return {
-      p: mouseParallaxEnabled ? clamp(0.5 + mp * 0.42) : 0,
-      z: 1 + mz,
-    };
+    camOut.p = mouseParallaxEnabled ? clamp(0.5 + mp * 0.42) : 0;
+    camOut.z = 1 + mz;
+    return camOut;
   }
   const u = 0.5 - 0.5 * Math.cos(2 * Math.PI * modT(t) / LOOP);
   const baseP = mouseParallaxEnabled ? 0.14 + 0.72 * u : u;
-  return {
-    p: clamp(baseP + mp * 0.14),
-    z: 1 + 0.014 * u + mz,
-  };
+  camOut.p = clamp(baseP + mp * 0.14);
+  camOut.z = 1 + 0.014 * u + mz;
+  return camOut;
 }
 
 // ---------- the ground plane ----------
@@ -79,9 +79,10 @@ const onPath = (x: number, y: number, r: number) => y > PY0 && Math.abs(x - path
 
 const HERO_X = 0.40 * W, HERO_BASE = 742;
 
-function groundCanvas(season: Season) {
+function groundCanvas(season: Season, y0 = 0) {
   const winter = isWinterLike(season), autumn = isAutumnLike(season), hallow = season === 'halloween';
-  const w = W + PAN * 1.3 + 80, c = mk(w, H), g = c.getContext('2d')!, r = rng(808);
+  const w = W + PAN * 1.3 + 80, ch = H - y0, c = mk(w, ch), g = c.getContext('2d')!, r = rng(808);
+  g.translate(0, -y0);
   const edge = (x: number) => brow(x);
   const shape = () => { g.beginPath(); g.moveTo(0, H); for (let x = 0; x <= w; x += 8) g.lineTo(x, edge(x)); g.lineTo(w, H); g.closePath(); };
   const gr = g.createLinearGradient(0, HOR - 30, 0, H);
@@ -98,9 +99,9 @@ function groundCanvas(season: Season) {
   g.save(); shape(); g.clip();
   const hzCol = hallow ? 'rgba(196,176,194,0.52)' : autumn ? 'rgba(224,212,200,0.55)' : winter ? 'rgba(232,242,252,0.68)' : 'rgba(206,228,224,0.55)';
   const hz = g.createLinearGradient(0, HOR - 20, 0, HOR + 70); hz.addColorStop(0, hzCol); hz.addColorStop(1, 'rgba(206,228,224,0)');
-  g.fillStyle = hz; g.fillRect(0, 0, w, H);
-  const sc = mk(Math.ceil(w / 4), Math.ceil(H / 4)), sg = sc.getContext('2d')!;
-  sg.scale(0.25, 0.25);
+  g.fillStyle = hz; g.fillRect(0, y0, w, ch);
+  const sc = mk(Math.ceil(w / 4), Math.ceil(ch / 4)), sg = sc.getContext('2d')!;
+  sg.setTransform(0.25, 0, 0, 0.25, 0, -y0 * 0.25);
   sg.filter = 'blur(3.5px)';
   const nb = winter ? 85 : 70;
   for (let i = 0; i < nb; i++) {
@@ -111,7 +112,8 @@ function groundCanvas(season: Season) {
     else sg.fillStyle = r() < 0.55 ? 'rgba(30,70,60,0.22)' : 'rgba(214,238,140,0.2)';
     sg.beginPath(); sg.ellipse(x, y, rx, ry, 0, 0, Math.PI * 2); sg.fill();
   }
-  g.drawImage(sc, 0, 0, w, H);
+  g.drawImage(sc, 0, y0, w, ch);
+  releaseCanvas(sc);
   g.globalCompositeOperation = 'screen';
   const pg = g.createRadialGradient(0, 0, 0, 0, 0, 420);
   const pgCol = winter ? 'rgba(255,253,246,0.42)' : hallow ? 'rgba(244,188,118,0.36)' : autumn ? 'rgba(255,220,148,0.44)' : 'rgba(255,232,150,0.5)';
@@ -140,6 +142,7 @@ function groundCanvas(season: Season) {
   pg2.fillStyle = winter ? '#b9cad9' : '#b8a77a'; pathPoly(pg2, 1.06, 0, PY0); pg2.fill();
   pg2.filter = 'none';
   g.drawImage(pCanvas, 0, PY0, w, ph);
+  releaseCanvas(pCanvas);
 
   const pc = g.createLinearGradient(0, PY0, 0, H);
   if (winter) { pc.addColorStop(0, '#cfdbe6'); pc.addColorStop(0.5, '#b5c4d2'); pc.addColorStop(1, '#9babb9'); }
@@ -163,6 +166,7 @@ function groundCanvas(season: Season) {
   }
   pg2.filter = 'none';
   g.drawImage(pCanvas, 0, PY0, w, ph);
+  releaseCanvas(pCanvas);
   for (let i = 0; i < 18; i++) {
     const nearOak = i < 4;
     const y = nearOak ? HERO_BASE - 4 + (r() - 0.5) * 26 : PY0 + 35 + Math.pow(r(), 0.75) * (H - PY0 - 55);
@@ -211,8 +215,8 @@ function groundCanvas(season: Season) {
 }
 
 // ---------- sky, hills, ridge ----------
-function skyCanvas(withSun = true) {
-  const c = mk(W + 60, HOR + 40), g = c.getContext('2d')!;
+function skyCanvas(withSun = true, compact = false) {
+  const c = mk(compact && !withSun ? 4 : W + 60, HOR + 40), g = c.getContext('2d')!;
   const gr = g.createLinearGradient(0, 0, 0, HOR);
   gr.addColorStop(0, '#1b5fbe'); gr.addColorStop(0.35, '#4c98dc'); gr.addColorStop(0.7, '#9fd3e6'); gr.addColorStop(0.9, '#cdeae2'); gr.addColorStop(1, '#e8f2dc');
   g.fillStyle = gr; g.fillRect(0, 0, c.width, c.height);
@@ -227,9 +231,10 @@ function skyCanvas(withSun = true) {
   g.fillStyle = '#fffdf2'; g.beginPath(); g.arc(SUN.x, SUN.y, 30, 0, Math.PI * 2); g.fill();
   return c;
 }
-function hillsCanvas(season: Season) {
+function hillsCanvas(season: Season, y0 = 0, y1 = H) {
   const winter = isWinterLike(season), hallow = season === 'halloween', autumn = season === 'autumn';
-  const c = mk(W + 120, H), g = c.getContext('2d')!, r = rng(606);
+  const ch = y1 - y0, c = mk(W + 120, ch), g = c.getContext('2d')!, r = rng(606);
+  g.translate(0, -y0);
   type HillCfg = {
     y0: number; amp: number; f: number; top: string; bot: string;
     lit: string; sh: string; rim: string; mist: string;
@@ -273,6 +278,7 @@ function hillsCanvas(season: Season) {
     {y0: HOR - 42, amp: 15, f: 0.0044, ...pal[3], peaks: [[280, 42, 170], [1140, 34, 180], [1730, 46, 175]], canopy: true},
     {y0: HOR - 20, amp: 12, f: 0.0052, ...pal[4], peaks: [[150, 28, 140], [640, 24, 160], [1440, 32, 170], [1880, 34, 150]], canopy: true},
   ];
+  const fc = mk(Math.ceil(c.width * 0.25), Math.ceil(ch * 0.25)), fg2 = fc.getContext('2d')!;
   layers.forEach((L, i) => {
     const yAt = (x: number) => {
       const wv = 0.55 * Math.sin(x * L.f + i * 2.1) + 0.32 * Math.sin(x * L.f * 2.25 + i * 1.1) + 0.16 * Math.cos(x * L.f * 4.3 + i * 3.4);
@@ -286,14 +292,14 @@ function hillsCanvas(season: Season) {
     };
     g.save();
     g.beginPath();
-    g.moveTo(0, H);
-    let minY = H;
+    g.moveTo(0, y1);
+    let minY = y1;
     for (let x = 0; x <= c.width; x += 6) {
       const y = yAt(x);
       if (y < minY) minY = y;
       g.lineTo(x, y);
     }
-    g.lineTo(c.width, H);
+    g.lineTo(c.width, y1);
     g.closePath();
     const gr = g.createLinearGradient(0, minY, 0, HOR + 25);
     gr.addColorStop(0, L.top);
@@ -303,8 +309,9 @@ function hillsCanvas(season: Season) {
     g.clip();
 
     // Directional slope facets (sun upper-left -> continuous left-facing lit faces & right-facing shadow faces)
-    const fc = mk(Math.ceil(c.width * 0.25), Math.ceil(H * 0.25)), fg2 = fc.getContext('2d')!;
-    fg2.scale(0.25, 0.25);
+    fg2.setTransform(1, 0, 0, 1, 0, 0);
+    fg2.clearRect(0, 0, fc.width, fc.height);
+    fg2.setTransform(0.25, 0, 0, 0.25, 0, -y0 * 0.25);
     fg2.filter = 'blur(1.25px)';
     let curSide = 0, runStart = 0;
     const flushRun = (x0: number, x1: number, side: number) => {
@@ -316,8 +323,8 @@ function hillsCanvas(season: Season) {
         if (rx === x0) fg2.moveTo(rx, ry);
         else fg2.lineTo(rx, ry);
       }
-      fg2.lineTo(x1 + (side > 0 ? 120 : 85), H);
-      fg2.lineTo(x0 + (side > 0 ? 95 : 65), H);
+      fg2.lineTo(x1 + (side > 0 ? 120 : 85), y1);
+      fg2.lineTo(x0 + (side > 0 ? 95 : 65), y1);
       fg2.closePath();
       fg2.fill();
     };
@@ -332,7 +339,7 @@ function hillsCanvas(season: Season) {
     }
     flushRun(runStart, c.width, curSide);
     fg2.filter = 'none';
-    g.drawImage(fc, 0, 0, c.width, H);
+    g.drawImage(fc, 0, y0, c.width, ch);
 
     // Winter sunlit snowfields or gentle cloud shadows across foothills
     if (winter) {
@@ -372,20 +379,22 @@ function hillsCanvas(season: Season) {
     mg.addColorStop(0.65, L.mist);
     mg.addColorStop(1, 'rgba(255,255,255,0)');
     g.fillStyle = mg;
-    g.fillRect(0, minY, c.width, H - minY);
+    g.fillRect(0, minY, c.width, y1 - minY);
     g.restore();
   });
+  releaseCanvas(fc);
   return c;
 }
 const RIDGE = (x: number) => HOR - 4 - 10 * Math.sin(x * 0.0026 + 0.4) - 5 * Math.sin(x * 0.009);
-function ridgeCanvas(front: boolean, season: Season) {
+function ridgeCanvas(front: boolean, season: Season, y0 = 0, y1 = H) {
   const winter = isWinterLike(season), hallow = season === 'halloween', autumn = season === 'autumn';
-  const c = mk(W + PAN * 0.15 + 120, H), g = c.getContext('2d')!, r = rng(front ? 71 : 70);
+  const c = mk(W + PAN * 0.15 + 120, y1 - y0), g = c.getContext('2d')!, r = rng(front ? 71 : 70);
+  g.translate(0, -y0);
   const top = (x: number) => RIDGE(x) + (front ? 14 : 0);
   g.fillStyle = hallow ? (front ? '#6d5e58' : '#7a6962') : autumn ? (front ? '#948d6f' : '#9c9478') : winter ? (front ? '#c0d2e2' : '#cadbe9') : (front ? '#7d9f86' : '#86a88f');
-  g.beginPath(); g.moveTo(0, H);
+  g.beginPath(); g.moveTo(0, y1);
   for (let x = 0; x <= c.width; x += 6) g.lineTo(x, top(x));
-  g.lineTo(c.width, H); g.closePath(); g.fill();
+  g.lineTo(c.width, y1); g.closePath(); g.fill();
   for (let i = 0; i < (front ? 260 : 140); i++) {
     const x = r() * c.width, y = top(x) + 2 + r() * (front ? 10 : 6), s = 3 + r() * (front ? 9 : 6);
     g.fillStyle = hallow ? (r() < 0.6 ? '#544642' : '#9a684a')
@@ -398,10 +407,10 @@ function ridgeCanvas(front: boolean, season: Season) {
 }
 
 // ---------- light ----------
-function raysCanvas(seed: number) {
-  const c = mk(W + 100, H), g = c.getContext('2d')!, r = rng(seed);
-  const sw = Math.ceil(c.width * 0.25), sh = Math.ceil(c.height * 0.25);
-  const sc = mk(sw, sh), sg = sc.getContext('2d')!;
+function raysCanvas(seed: number, nativeQuarter = false) {
+  const fullW = W + 100, fullH = H;
+  const sw = Math.ceil(fullW * 0.25), sh = Math.ceil(fullH * 0.25);
+  const sc = mk(sw, sh), sg = sc.getContext('2d')!, r = rng(seed);
   sg.scale(0.25, 0.25);
   sg.filter = 'blur(3.5px)';
   for (let i = 0; i < 7; i++) {
@@ -412,7 +421,10 @@ function raysCanvas(seed: number) {
     sg.lineTo(SUN.x + Math.cos(a - wd) * len, SUN.y + Math.sin(a - wd) * len); sg.lineTo(SUN.x + Math.cos(a + wd) * len, SUN.y + Math.sin(a + wd) * len); sg.closePath(); sg.fill();
   }
   sg.filter = 'none';
-  g.drawImage(sc, 0, 0, c.width, c.height);
+  if (nativeQuarter) return sc;
+  const c = mk(fullW, fullH), g = c.getContext('2d')!;
+  g.drawImage(sc, 0, 0, fullW, fullH);
+  releaseCanvas(sc);
   return c;
 }
 
@@ -427,6 +439,8 @@ export type Hill = {
   L4: Layer; MD: Layer; L23: Layer; L2: Layer; L1: Layer; rays: [HTMLCanvasElement, HTMLCanvasElement]; tsh: HTMLCanvasElement;
   back: Blade[]; tuftA: Blade[]; tuftB: Blade[]; tuftC: Blade[]; mid: Blade[]; midFront: Blade[]; ridgeBack: HTMLCanvasElement; frontA: Blade[]; frontB: Blade[]; fg: Blade[]; leaves: FLeaf[];
   christmasLights: ChristmasLight[]; christmasStars: ChristmasStar[]; pumpkins: Pumpkin[];
+  skyBareW?: number; skyBareH?: number; cloudsW?: number; cloudsH?: number; cirrusW?: number; cirrusH?: number;
+  hillsY?: number; ridgeY?: number; ridgeBackY?: number; groundY?: number; raysW?: number; raysH?: number;
 };
 type FLeaf = {T: HTree; u: number; v: number; tr: number; col: string; s: number; fr: number; ph: number; vx: number; vy: number};
 
@@ -514,19 +528,22 @@ export async function paintOneOak(season: Season = 'summer', onProgress?: (msg: 
         ? ['frostPine', 'frostPineTall', 'snowFir', 'frostPine', 'bare', 'winterOak', 'winterBirch', 'frostPineTall', 'snowFir']
         : ['pine', 'pineTall', 'fir', 'pine', 'teal', 'faded', 'poplar', 'birch', 'gold', 'pineTall', 'fir'];
   const isConifer = (id: string) => id === 'pine' || id === 'fir' || id === 'frostPine' || id === 'pineTall' || id === 'frostPineTall' || id === 'snowFir' || id === 'christmasPine';
-  const ridgeBack = mk(W + PAN * 0.15 + 160, H), rb = ridgeBack.getContext('2d')!;
+  const ridgeBackY = deferLook ? 500 : 0;
+  const ridgeBackY1 = deferLook ? 760 : H;
+  const ridgeBack = mk(W + PAN * 0.15 + 160, ridgeBackY1 - ridgeBackY), rb = ridgeBack.getContext('2d')!;
+  if (ridgeBackY > 0) rb.translate(0, -ridgeBackY);
   const ridgeStep = 1 / clamp(treeMul, 0.4, 2.0);
   const FAR_RES = 0.6;
   for (let x = -60; x < ridgeBack.width + 40; x += (30 + r() * 50) * ridgeStep) {
     const id = ids[(r() * ids.length) | 0], seed = 1 + ((r() * 2) | 0);
     const flat = getFlatBase(id, seed, FAR_RES);
     const m = REF * (0.11 + r() * 0.055) * (isConifer(id) ? 0.85 : 1) / 818, base = RIDGE(x) + 2 + r() * 8;
-    rb.drawImage(flat, x - 337 * m, base - 1066 * m, 720 * m, 1280 * m);
+    rb.drawImage(flat.c, x + (flat.ox - 337) * m, base + (flat.oy - 1066) * m, (flat.c.width / FAR_RES) * m, (flat.c.height / FAR_RES) * m);
     await maybeYield();
   }
   rb.globalCompositeOperation = 'source-atop';
   rb.fillStyle = hallow ? 'rgba(176,158,178,0.78)' : autumn ? 'rgba(198,184,180,0.8)' : winter ? 'rgba(202,218,236,0.72)' : 'rgba(174,201,218,0.8)';
-  rb.fillRect(0, 0, ridgeBack.width, H);
+  rb.fillRect(0, ridgeBackY, ridgeBack.width, ridgeBackY1 - ridgeBackY);
   for (let x = -40; x < W + PAN * 0.15 + 40; x += (42 + r() * 52) * ridgeStep) {
     const id = ids[(r() * ids.length) | 0], corridor = x > 0.4 * W && x < 0.56 * W;
     const sc = (corridor ? 0.18 : 0.2 + r() * 0.095) * (isConifer(id) ? 0.82 : 1);
@@ -534,6 +551,7 @@ export async function paintOneOak(season: Season = 'summer', onProgress?: (msg: 
     await maybeYield();
   }
   L4.sort((a, b) => a.base - b.base);
+  clearFlatBasesByRes(FAR_RES);
 
   onProgress?.('crescendo o carvalho e pinheiros…');
   await tick();
@@ -541,6 +559,7 @@ export async function paintOneOak(season: Season = 'summer', onProgress?: (msg: 
   // the one oak: ancient, thick brown trunk, wide low crown on the knoll where the path ends
   const hero = mapTree('hero', 4, HERO_X, HERO_BASE, 1.16, parY(HERO_BASE), LOOK_MID);
   attachHero(hero, winter);
+  clearBasesByRes(2);
   await maybeYield();
   // a grove gathers around the old oak: a tall linden companion on the right (or Christmas pine in Dec),
   // plus staggered pines and broadleaves at varied depths (avoiding a flat row).
@@ -669,6 +688,7 @@ export async function paintOneOak(season: Season = 'summer', onProgress?: (msg: 
     }
   }
   MD.sort((a, b) => a.base - b.base);
+  clearBasesByRes(0.75);
 
   // mid-foreground meadow: scattered trees and shrubs breaking up the open mid-ground on both sides of the path.
   const L2TreeSpecs: [string, number, number, number, number][] = [
@@ -911,36 +931,40 @@ export async function paintOneOak(season: Season = 'summer', onProgress?: (msg: 
   }
   const skip = (x: number, y: number, q: number) => onPath(x, y, q);
   const gw = W + PAN * 1.5 + 160, nk = gw / 2470 * 0.8, gk = winter ? 0.34 : 1;
-  const sky = skyCanvas();
-  const skyBare = skyCanvas(false);
+  const skyBare = skyCanvas(false, deferLook);
+  const sky = deferLook ? skyBare : skyCanvas();
   await maybeYield();
-  const clouds = cloudDeck(W + 1000, HOR + 40, [
+  const cloudsW = W + 1000, cloudsH = HOR + 40;
+  const clouds = cloudDeck(cloudsW, cloudsH, [
     [900, HOR - 62, 1.35, 0.05, 0.85],
     [2060, HOR - 55, 1.6, 0.04, 1.0],
     [1400, HOR - 40, 2.45, 0.02, 1.35],
-  ], SUN, 900);
-  const cirrus = cirrusDeck(W, HOR, 912);
+  ], SUN, 900, deferLook);
+  const cirrus = cirrusDeck(W, HOR, 912, deferLook);
   await maybeYield();
-  const hills = hillsCanvas(season);
+  const hillsY = deferLook ? 420 : 0;
+  const hills = hillsCanvas(season, hillsY, deferLook ? 760 : H);
   await maybeYield();
-  const ridge: [HTMLCanvasElement, HTMLCanvasElement] = [ridgeCanvas(false, season), ridgeCanvas(true, season)];
+  const ridgeY = deferLook ? 660 : 0;
+  const ridge: [HTMLCanvasElement, HTMLCanvasElement] = [ridgeCanvas(false, season, ridgeY, deferLook ? 760 : H), ridgeCanvas(true, season, ridgeY, deferLook ? 760 : H)];
   await maybeYield();
-  const ground = groundCanvas(season);
+  const groundY = deferLook ? HOR - 40 : 0;
+  const ground = groundCanvas(season, groundY);
   await maybeYield();
-  const rays: [HTMLCanvasElement, HTMLCanvasElement] = [raysCanvas(55), raysCanvas(56)];
+  const rays: [HTMLCanvasElement, HTMLCanvasElement] = [raysCanvas(55, deferLook), raysCanvas(56, deferLook)];
   const tsh = poolShadowTex();
   await maybeYield();
-  const back = makeBlades({seed: 21, w: gw, y0: HOR + 6, y1: 800, n: Math.round(1600 * nk * gk), size0: 5, size1: 14, par: parY, hz: 0.2, hazeCol: hzNear, season, skip});
-  const tuftA = makeBlades({seed: 26, w: gw, y0: HOR - 2, y1: 735, n: Math.round(2600 * nk * gk), size0: 3, size1: 6, par: parY, hz: 0.24, hazeCol: hzNear, season, skip, clumps: 300});
-  const tuftB = makeBlades({seed: 27, w: gw, y0: 735, y1: 772, n: Math.round(2600 * nk * gk), size0: 5, size1: 10, par: parY, hz: 0.16, hazeCol: hzNear, season, skip, clumps: 240});
+  const back = makeBlades({seed: 21, w: gw, y0: HOR + 6, y1: 800, n: Math.round(1600 * nk * gk), size0: 5, size1: 14, par: parY, hz: 0.2, hazeCol: hzNear, season, skip, gpuOnly: deferLook});
+  const tuftA = makeBlades({seed: 26, w: gw, y0: HOR - 2, y1: 735, n: Math.round(2600 * nk * gk), size0: 3, size1: 6, par: parY, hz: 0.24, hazeCol: hzNear, season, skip, clumps: 300, gpuOnly: deferLook});
+  const tuftB = makeBlades({seed: 27, w: gw, y0: 735, y1: 772, n: Math.round(2600 * nk * gk), size0: 5, size1: 10, par: parY, hz: 0.16, hazeCol: hzNear, season, skip, clumps: 240, gpuOnly: deferLook});
   await maybeYield();
-  const tuftC = makeBlades({seed: 28, w: gw, y0: 772, y1: 806, n: Math.round(2200 * nk * gk), size0: 9, size1: 16, par: parY, hz: 0.1, hazeCol: hzNear, season, skip, clumps: 170});
-  const mid = makeBlades({seed: 22, w: gw, y0: 796, y1: 845, n: Math.round(1150 * nk * gk), size0: 14, size1: 20, par: parY, hz: 0.05, hazeCol: hzNear, season, skip});
-  const midFront = makeBlades({seed: 29, w: gw, y0: 845, y1: 930, n: Math.round(2250 * nk * gk), size0: 20, size1: 30, par: parY, hz: 0.03, hazeCol: hzNear, season, skip});
+  const tuftC = makeBlades({seed: 28, w: gw, y0: 772, y1: 806, n: Math.round(2200 * nk * gk), size0: 9, size1: 16, par: parY, hz: 0.1, hazeCol: hzNear, season, skip, clumps: 170, gpuOnly: deferLook});
+  const mid = makeBlades({seed: 22, w: gw, y0: 796, y1: 845, n: Math.round(1150 * nk * gk), size0: 14, size1: 20, par: parY, hz: 0.05, hazeCol: hzNear, season, skip, gpuOnly: deferLook});
+  const midFront = makeBlades({seed: 29, w: gw, y0: 845, y1: 930, n: Math.round(2250 * nk * gk), size0: 20, size1: 30, par: parY, hz: 0.03, hazeCol: hzNear, season, skip, gpuOnly: deferLook});
   await maybeYield();
-  const frontA = makeBlades({seed: 23, w: gw, y0: 926, y1: 952, n: Math.round(900 * nk * gk), size0: 30, size1: 36, par: parY, hz: 0, hazeCol: hzNear, season, skip});
-  const frontB = makeBlades({seed: 24, w: gw, y0: 952, y1: H + 4, n: Math.round(2600 * nk * gk), size0: 36, size1: 74, par: parY, hz: 0, hazeCol: hzNear, season, skip});
-  const fg = makeBlades({seed: 25, w: gw, y0: H - 10, y1: H + 30, n: Math.round(240 * nk * gk), size0: 120, size1: 230, par: () => 1.4, hz: 0, hazeCol: hzNear, season, plain: true, skip});
+  const frontA = makeBlades({seed: 23, w: gw, y0: 926, y1: 952, n: Math.round(900 * nk * gk), size0: 30, size1: 36, par: parY, hz: 0, hazeCol: hzNear, season, skip, gpuOnly: deferLook});
+  const frontB = makeBlades({seed: 24, w: gw, y0: 952, y1: H + 4, n: Math.round(2600 * nk * gk), size0: 36, size1: 74, par: parY, hz: 0, hazeCol: hzNear, season, skip, gpuOnly: deferLook});
+  const fg = makeBlades({seed: 25, w: gw, y0: H - 10, y1: H + 30, n: Math.round(240 * nk * gk), size0: 120, size1: 230, par: () => 1.4, hz: 0, hazeCol: hzNear, season, plain: true, skip, gpuOnly: deferLook});
   return {
     season,
     sky, skyBare, clouds, cirrus, hills, ridge, ridgeBack, ground,
@@ -951,6 +975,14 @@ export async function paintOneOak(season: Season = 'summer', onProgress?: (msg: 
     christmasLights,
     christmasStars,
     pumpkins,
+    skyBareW: W + 60, skyBareH: HOR + 40,
+    cloudsW, cloudsH,
+    cirrusW: W, cirrusH: HOR,
+    hillsY,
+    ridgeY,
+    ridgeBackY,
+    groundY,
+    raysW: W + 100, raysH: H,
   };
 }
 
@@ -1055,6 +1087,7 @@ function poolShadowTex() {
   for (let i = 0; i < 110; i++) { const x = 60 + r() * 600, y = 25 + r() * 100; g.fillStyle = `rgba(0,0,0,${0.5 + r() * 0.5})`; g.beginPath(); g.ellipse(x, y, 3 + r() * 9, 2 + r() * 4, 0, 0, Math.PI * 2); g.fill(); }
   g.globalCompositeOperation = 'source-in'; g.fillStyle = 'rgb(50,82,110)'; g.fillRect(0, 0, c.width, c.height);
   const o = mk(c.width, c.height), og = o.getContext('2d')!; og.filter = 'blur(4px)'; og.drawImage(c, 0, 0);
+  releaseCanvas(c);
   return o;
 }
 function shadowPools(g: C2, Ts: HTree[], tex: HTMLCanvasElement, t: number, p: number, alpha: number) {

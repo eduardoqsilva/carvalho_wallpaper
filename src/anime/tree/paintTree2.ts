@@ -10,6 +10,55 @@
 // 5. Texture: lit leaves overlap into irregular patches with leaf-shaped edges; soft edges + colour mottling.
 // Deterministic: the same seed always grows the same tree.
 
+export function releaseCanvas(c: HTMLCanvasElement | null | undefined) {
+  if (!c) return;
+  c.width = 0;
+  c.height = 0;
+}
+
+export function cropCanvasAlpha(src: HTMLCanvasElement, padPx = 2): {c: HTMLCanvasElement; dx: number; dy: number} | null {
+  const w = src.width, h = src.height;
+  if (w <= 0 || h <= 0) { releaseCanvas(src); return null; }
+  const g = src.getContext('2d', {willReadFrequently: true});
+  if (!g) return {c: src, dx: 0, dy: 0};
+  const data = g.getImageData(0, 0, w, h).data;
+  let minX = w, minY = h, maxX = -1, maxY = -1;
+  for (let y = 0; y < h; y++) {
+    let rowIdx = y * w * 4 + 3;
+    for (let x = 0; x < w; x++, rowIdx += 4) {
+      if (data[rowIdx] > 0) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX < minX || maxY < minY) {
+    releaseCanvas(src);
+    return null;
+  }
+  minX = Math.max(0, minX - padPx);
+  minY = Math.max(0, minY - padPx);
+  maxX = Math.min(w - 1, maxX + padPx);
+  maxY = Math.min(h - 1, maxY + padPx);
+  const cw = maxX - minX + 1, ch = maxY - minY + 1;
+  if (cw * ch < w * h * 0.85) {
+    const out = document.createElement('canvas');
+    out.width = cw;
+    out.height = ch;
+    const og = out.getContext('2d', {willReadFrequently: true})!;
+    og.drawImage(src, minX, minY, cw, ch, 0, 0, cw, ch);
+    releaseCanvas(src);
+    return {c: out, dx: minX, dy: minY};
+  }
+  return {c: src, dx: 0, dy: 0};
+}
+
+export function clearRampCache() {
+  RAMP_LUT_CACHE.clear();
+}
+
 export const W = 720, H = 1280;
 let S = 2;
 type C2 = CanvasRenderingContext2D;
@@ -224,7 +273,7 @@ let CUR_CLUSTER_W = CLUSTER_W;
 let PIVOTS = new Map<number, V3>();
 type Item = Seg | Leaf;
 
-function grow(lod = 1): Item[] {
+function grow(lod = 1, keepGrowLog = false): Item[] {
   // space colonization: attraction points fill the crown; branches grow toward the points near them
   const r = rng(2024), items: Item[] = [];
   const A: V3[] = [];
@@ -239,7 +288,7 @@ function grow(lod = 1): Item[] {
     A.push(p);
   }
   type Node = {p: V3; parent: number; kids: number; w: number; it?: number};
-  LAST_A = A.map((p) => [p[0], p[1], p[2]] as V3);
+  LAST_A = keepGrowLog ? A.map((p) => [p[0], p[1], p[2]] as V3) : [];
   const N: Node[] = [];
   // trunk column up to the fork (shrubs: just a root; their stems are limbs)
   N.push({p: [341, 1064, 0], parent: -1, kids: 0, w: 0});
@@ -623,6 +672,7 @@ function trunkBlend(g: C2) {
   fade.addColorStop(0, 'rgba(0,0,0,0)'); fade.addColorStop(1, 'rgba(0,0,0,1)');
   t.fillStyle = fade; t.fillRect(0, 0, ow * S, oh * S);
   g.save(); g.drawImage(c, ox, oy, ow, oh); g.restore();
+  releaseCanvas(c);
 }
 
 // the species' trunk: the study trunk stretched to this height and girth, then bent row by row (lean, S-curve)
@@ -641,6 +691,7 @@ function trunk(g: C2, extend = false) {
   trunkBase(t, extend);
   if (straight && !GI) {
     g.drawImage(c, tx0, ty0, tw, th);
+    releaseCanvas(c);
     return;
   }
   const y0 = 0, yEnd = Math.min(th * S, Math.ceil((1072 - ty0) * S));
@@ -652,6 +703,7 @@ function trunk(g: C2, extend = false) {
     const dx = trunkOff(f) + 337 + (tx0 - 337) * gw;
     g.drawImage(c, 0, y, tw * S, h, dx, ty0 + y / S, tw * gw, h / S);
   }
+  releaseCanvas(c);
 }
 
 function trunkBase(g: C2, extend = false) {
@@ -853,12 +905,12 @@ function mottleList(r: () => number, n = 2600): [number, number, number, number,
 const lowLimbs = (items: Item[]) => items.filter((it): it is Seg => it.kind === 'seg' && it.w0 > 4.2 * Math.max(0.6, TW) && Math.max(it.a[1], it.b[1]) > C[1] + 0.34 * RYB && it.z > -25);
 
 // the tree alone on a transparent canvas (W*S x H*S), for scenes; seed picks the variant, sp the species
-export function buildTree(seed = 0, sp: Species = STUDY, res = 2): HTMLCanvasElement {
+export function buildTree(seed = 0, sp: Species = STUDY, res = 2, willReadFrequently = false): HTMLCanvasElement {
   SEED = seed; S = res; useSpecies(sp);
   CUR_CLUSTER_W = CLUSTER_W;
   const lod = res <= 0.65 ? 0.5 : res < 1 ? 0.72 : 1;
   const tree = document.createElement('canvas'); tree.width = W * S; tree.height = H * S;
-  const g = tree.getContext('2d')!; g.scale(S, S);
+  const g = tree.getContext('2d', willReadFrequently ? {willReadFrequently: true} : undefined)!; g.scale(S, S);
   trunk(g);
   const items = grow(lod);
   items.sort((p, q) => p.z - q.z);
@@ -927,6 +979,7 @@ export function buildTree(seed = 0, sp: Species = STUDY, res = 2): HTMLCanvasEle
     lg.beginPath(); lg.ellipse(x, y, s, s * 0.7, a, 0, Math.PI * 2); lg.fill();
   }
   g.save(); g.setTransform(1, 0, 0, 1, 0, 0); if (S >= 1.5) g.filter = 'blur(0.6px)'; g.drawImage(litC, 0, 0); g.restore();
+  releaseCanvas(litC);
   const tg2 = tree.getContext('2d')!; tg2.save(); tg2.globalCompositeOperation = 'destination-out'; tg2.fillStyle = '#000';
   tg2.beginPath();
   for (const [x, y, s, a] of speckList()) leafSubPath(tg2, x, y, s, a);
@@ -943,8 +996,22 @@ export function buildTree(seed = 0, sp: Species = STUDY, res = 2): HTMLCanvasEle
   trunkBlend(g);                                   // trunk again on top, fading up into the main limb: no collar, no seam
   foreBunches(g);                                  // nearest sprays hang in front of the limbs
 
+  LAST_A = [];
+  PIVOTS.clear();
   SEED = 0; S = 2; useSpecies(STUDY);
   return tree;
+}
+
+export function buildTreeCropped(seed = 0, sp: Species = STUDY, res = 2): {c: HTMLCanvasElement; ox: number; oy: number} {
+  const tree = buildTree(seed, sp, res, true);
+  const cropped = cropCanvasAlpha(tree, 2);
+  if (!cropped) {
+    const c = document.createElement('canvas');
+    c.width = 1;
+    c.height = 1;
+    return {c, ox: 0, oy: 0};
+  }
+  return {c: cropped.c, ox: cropped.dx / res, oy: cropped.dy / res};
 }
 
 // The same tree as PIECES for wind, in painter's order. Wood pieces never deform (the scene only leans them as a
@@ -961,7 +1028,7 @@ export type TreePiece = {
   flecks: number[];                // leaf centres (x, y pairs, tree units): where single leaves flip in the wind
   fc: string;                      // colour of a flipped leaf's pale underside
 };
-export function buildTreePieces(seed = 0, sp: Species = STUDY, res = 2): TreePiece[] {
+export function buildTreePieces(seed = 0, sp: Species = STUDY, res = 2, skipFlecks = false): TreePiece[] {
   SEED = seed; S = res; useSpecies(sp);
   const isHero = sp.id.startsWith('hero');
   const lod = res < 1 ? 0.65 : 1;
@@ -1116,6 +1183,7 @@ export function buildTreePieces(seed = 0, sp: Species = STUDY, res = 2): TreePie
       }
     }
     k.save(); k.setTransform(1, 0, 0, 1, 0, 0); if (isHero && S >= 2) k.filter = 'blur(0.6px)'; k.drawImage(lit, 0, 0); k.restore();
+    releaseCanvas(lit);
     let hasSpeck = false;
     for (let i = 0; i < specks.length; i++) {
       const spk = specks[i];
@@ -1129,8 +1197,10 @@ export function buildTreePieces(seed = 0, sp: Species = STUDY, res = 2): TreePie
     drawOrnaments(k, g.leaves);
     const cxm = g.leaves.reduce((s, l) => s + l.x, 0) / g.leaves.length, cym = g.leaves.reduce((s, l) => s + l.y, 0) / g.leaves.length;
     const fl: number[] = [];
-    for (const l of g.leaves) if (h01(l.x * 1.7, l.y * 0.3) < 0.06) fl.push(l.x, l.y);
-    return {kind: 'cluster', c, x: x0, y: y0, px: piv[0], py: piv[1], ph: h01(g.id * 0.37, seed + 0.5), rim: sstep(0.6, 0.95, envD([cxm, cym, 0])), flecks: fl, fc};
+    if (!skipFlecks) {
+      for (const l of g.leaves) if (h01(l.x * 1.7, l.y * 0.3) < 0.06) fl.push(l.x, l.y);
+    }
+    return {kind: 'cluster', c, x: x0, y: y0, px: piv[0], py: piv[1], ph: h01(g.id * 0.37, seed + 0.5), rim: sstep(0.6, 0.95, envD([cxm, cym, 0])), flecks: fl, fc: skipFlecks ? '' : fc};
   };
   const back = gl.filter((g) => g.z < zc).map(clusterPiece), front = gl.filter((g) => g.z >= zc).map(clusterPiece);
 
@@ -1149,12 +1219,27 @@ export function buildTreePieces(seed = 0, sp: Species = STUDY, res = 2): TreePie
     const x1 = Math.max(cx + R * 1.6 * LS, px + 4), y1 = Math.max(cy + R * 1.6 * LS, py + 4);
     const c = document.createElement('canvas'); c.width = Math.ceil((x1 - x0) * S); c.height = Math.ceil((y1 - y0) * S);
     const k = c.getContext('2d')!; k.scale(S, S); k.translate(-x0, -y0); drawBunch(k, bsp);
-    const fl: number[] = []; for (let q = 0; q < 6; q++) fl.push(cx + (h01(i, q) - 0.5) * R * 1.4, cy + (h01(q, i + 3) - 0.5) * R);
-    bunches.push({kind: 'cluster', c, x: x0, y: y0, px, py, ph: h01(i + 0.3, seed + 7), rim: 0.6, flecks: fl, fc});
+    const fl: number[] = [];
+    if (!skipFlecks) {
+      for (let q = 0; q < 6; q++) fl.push(cx + (h01(i, q) - 0.5) * R * 1.4, cy + (h01(q, i + 3) - 0.5) * R);
+    }
+    bunches.push({kind: 'cluster', c, x: x0, y: y0, px, py, ph: h01(i + 0.3, seed + 7), rim: 0.6, flecks: fl, fc: skipFlecks ? '' : fc});
   }
-  const wood = (src: HTMLCanvasElement): TreePiece => ({kind: 'wood', c: src, x: bx0, y: by0, px: 0, py: 0, ph: 0, rim: 0, flecks: [], fc});
-  const out = [wood(T.c), ...back, wood(B.c), ...front, wood(D.c), ...bunches];
+  const out: TreePiece[] = [];
+  const pushWood = (src: HTMLCanvasElement) => {
+    const cropped = cropCanvasAlpha(src, 2);
+    if (!cropped) return;
+    out.push({kind: 'wood', c: cropped.c, x: bx0 + cropped.dx / S, y: by0 + cropped.dy / S, px: 0, py: 0, ph: 0, rim: 0, flecks: [], fc: ''});
+  };
+  pushWood(T.c);
+  out.push(...back);
+  pushWood(B.c);
+  out.push(...front);
+  pushWood(D.c);
+  out.push(...bunches);
   CUR_CLUSTER_W = CLUSTER_W;
+  LAST_A = [];
+  PIVOTS.clear();
   SEED = 0; S = 2; useSpecies(STUDY);
   return out;
 }
@@ -1166,11 +1251,13 @@ export function growthLog(seed = 0, sp: Species = STUDY) {
   SEED = seed; useSpecies(sp);
   const trunkC = document.createElement('canvas'); trunkC.width = W * S; trunkC.height = H * S;
   const tg = trunkC.getContext('2d')!; tg.scale(S, S); trunk(tg);
-  const items = grow();
+  const items = grow(1, true);
   const segs: GrowSeg[] = [];
   for (const it of items) if (it.kind === 'seg') segs.push({a: [it.a[0], it.a[1]], b: [it.b[0], it.b[1]], w0: it.w0, w1: it.w1, it: it.it ?? -1, z: it.z});
   const out = {trunk: trunkC, A: LAST_A.map((p) => [p[0], p[1], p[2]] as [number, number, number]), segs, fork: F,
     env: {cx: C[0], cy: C[1], rx: RX, ryT: RYT, ryB: RYB}, maxIt: segs.reduce((m, q) => Math.max(m, q.it), 0)};
+  LAST_A = [];
+  PIVOTS.clear();
   SEED = 0; useSpecies(STUDY);
   return out;
 }

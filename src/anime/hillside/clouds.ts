@@ -2,6 +2,7 @@
 // toward the sun, cool lavender away), soft lobe shadows and warm rims, a flat cool underside, brush dabs, thin
 // wisps trailing off the base. Plus the soft shadow a cloud throws on the ground.
 import {rng} from './grass';
+import {releaseCanvas} from '../tree/paintTree2';
 
 type C2 = CanvasRenderingContext2D;
 const mk = (w: number, h: number) => { const c = document.createElement('canvas'); c.width = Math.max(1, Math.ceil(w)); c.height = Math.max(1, Math.ceil(h)); return c; };
@@ -41,6 +42,7 @@ export function cumulus(g: C2, cx: number, base: number, sx: number, hz: number,
   }
   k.filter = `blur(${(3 * sx).toFixed(1)}px)`; k.drawImage(sh, 0, 0);
   k.filter = `blur(${(4 * sx).toFixed(1)}px)`; k.drawImage(lit, 0, 0); k.filter = 'none';
+  releaseCanvas(sh); releaseCanvas(lit);
   const bg = k.createLinearGradient(0, bh - 60 * sx, 0, bh);
   bg.addColorStop(0, 'rgba(130,138,182,0)'); bg.addColorStop(1, 'rgba(118,126,172,0.55)');
   k.fillStyle = bg; k.fillRect(0, 0, bw, bh + 20);
@@ -58,6 +60,7 @@ export function cumulus(g: C2, cx: number, base: number, sx: number, hz: number,
     wk.beginPath(); wk.ellipse(xc, y, len, (2 + r() * 3.5) * sx, (r() - 0.5) * 0.06, 0, Math.PI * 2); wk.fill();
   }
   k.drawImage(wc, 0, 0);
+  releaseCanvas(wc);
   // feathery streaks combed off the sunlit tops (downwind, right), past the silhouette
   const fc = mk(bw, bh + 20), fk = fc.getContext('2d')!; fk.filter = `blur(${(3.2 * sx).toFixed(1)}px)`;
   for (let i = 0; i < (tall < 0.9 ? 8 : 16); i++) {
@@ -66,25 +69,30 @@ export function cumulus(g: C2, cx: number, base: number, sx: number, hz: number,
     fk.beginPath(); fk.ellipse(x - ox + len * 0.5, y - oy - rad * (0.55 + r() * 0.3), len, (2 + r() * 3) * sx, -0.08 + r() * 0.06, 0, Math.PI * 2); fk.fill();
   }
   k.globalCompositeOperation = 'source-over'; k.drawImage(fc, 0, 0);
+  releaseCanvas(fc);
   // soft, slightly translucent edges: keep the core, let the outline thin into the sky
   const soft = mk(bw, bh + 20), so = soft.getContext('2d')!; so.filter = `blur(${(2.2 * sx).toFixed(1)}px)`; so.drawImage(q, 0, 0);
   k.globalCompositeOperation = 'destination-in'; k.drawImage(soft, 0, 0);
   g.save(); g.globalAlpha = 0.22; g.drawImage(soft, ox, oy); g.restore();
+  releaseCanvas(soft);
   k.globalCompositeOperation = 'destination-out';
   const fb = k.createLinearGradient(0, bh - 10 * sx, 0, bh + 2);
   fb.addColorStop(0, 'rgba(0,0,0,0)'); fb.addColorStop(1, 'rgba(0,0,0,1)');
   k.fillStyle = fb; k.fillRect(0, bh - 10 * sx, bw, 40 * sx);
   g.save(); g.filter = `blur(${(0.7 + 1.6 * hz).toFixed(1)}px)`; g.drawImage(q, ox, oy); g.restore();
+  releaseCanvas(q);
 }
 
 // a deck of clouds: [x, base, size, haze, tall][], painted once on a wide canvas (it drifts downwind)
-export function cloudDeck(w: number, h: number, list: [number, number, number, number, number][], sun: {x: number; y: number}, seed: number) {
+export function cloudDeck(w: number, h: number, list: [number, number, number, number, number][], sun: {x: number; y: number}, seed: number, nativeHalf = false) {
   const hw = Math.max(1, Math.ceil(w * 0.5)), hh = Math.max(1, Math.ceil(h * 0.5));
   const hc = mk(hw, hh), hg = hc.getContext('2d')!;
   const hSun = {x: sun.x * 0.5, y: sun.y * 0.5};
   list.forEach(([x, b, s, hz, tall], i) => cumulus(hg, x * 0.5, b * 0.5, s * 0.5, hz, seed + i, tall, hSun));
+  if (nativeHalf) return hc;
   const c = mk(w, h), g = c.getContext('2d')!;
   g.drawImage(hc, 0, 0, w, h);
+  releaseCanvas(hc);
   return c;
 }
 
@@ -101,7 +109,7 @@ export function cloudShadowTex(seed: number) {
 }
 
 // seamless high-altitude cirrus wisps, painted once at half-res and tiled endlessly across the sky
-export function cirrusDeck(w: number, h: number, seed: number) {
+export function cirrusDeck(w: number, h: number, seed: number, nativeHalf = false) {
   const hw = Math.max(1, Math.ceil(w * 0.5)), hh = Math.max(1, Math.ceil(h * 0.5));
   const hc = mk(hw, hh), hg = hc.getContext('2d')!, r = rng(seed);
   hg.filter = 'blur(2.4px)';
@@ -131,7 +139,9 @@ export function cirrusDeck(w: number, h: number, seed: number) {
       }
     }
   }
+  if (nativeHalf) return hc;
   const c = mk(w, h), g = c.getContext('2d')!;
   g.drawImage(hc, 0, 0, w, h);
+  releaseCanvas(hc);
   return c;
 }
