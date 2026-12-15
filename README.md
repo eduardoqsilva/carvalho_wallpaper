@@ -10,6 +10,15 @@ Wallpaper interativo em estilo anime de uma colina ventosa com um velho carvalho
 
 ---
 
+## Inspiração
+
+Este projeto foi inspirado no canal **[@codeframes](https://youtube.com/@codeframes?si=hrWEeOPeywfbDJfw)**, que deu a ideia de transformar essa cena em um wallpaper interativo:
+
+- **Canal:** [https://youtube.com/@codeframes?si=hrWEeOPeywfbDJfw](https://youtube.com/@codeframes?si=hrWEeOPeywfbDJfw)
+- **Vídeo específico:** [https://youtu.be/UmZYL8eV9WA](https://youtu.be/UmZYL8eV9WA)
+
+---
+
 ## Requisitos importantes
 
 - **Wallpaper Engine** (wallpaper do tipo **Web** — configurado via `project.json` e `index.html`).
